@@ -1,15 +1,19 @@
 # 阿里云只读账号与权限（wist-harvest）
 
-> 目标：给 `wist-harvest` 一个**只读 RAM 用户**，权限刚好够采资产；需要成本时再单独加账单只读。
-> 适用：`wist-harvest >= 0.8.0`（`vendor = "ALIYUN"`）。
+> 目标：给 `wist-harvest` 一个**只读 RAM 用户**，权限刚好够采资产 + 拉账单（成本）。
+> 适用：`wist-harvest >= 0.8.0`（`vendor = "ALIYUN"`）；账单链路（` CBILL: ` 帧）需 `>= 0.9.0`。
 
 ## 0. 快速清单
 
 1. 建一个 RAM 用户，**只开 OpenAPI 调用访问**，不要控制台登录；
-2. 挂 `AliyunECSReadOnlyAccess` + `AliyunVPCReadOnlyAccess`（成本再挂 `AliyunBSSReadOnlyAccess`）；
-3. 把 AccessKey 写进 `.wist/sec-value.yml` 的 `ali_secretid` / `ali_secretkey`；
-4. 数据源写 `vendor = "ALIYUN"`、`source_code = "aliyun-prod"`；
-5. 用 `aliyun ecs DescribeInstances` 和 `wist-harvest once` 各验一次。
+2. 挂 `AliyunECSReadOnlyAccess` + `AliyunVPCReadOnlyAccess` + `AliyunBSSReadOnlyAccess`；
+3. **建完立刻核对**：`aliyun ram ListPoliciesForUser --UserName <u>` 必须看到三条（新账号默认**零策略**）；
+4. 把 AccessKey 写进 `.wist/sec-value.yml` 的 `ali_secretid` / `ali_secretkey`；
+5. 数据源写 `vendor = "ALIYUN"`、`source_code = "aliyun-prod"`；
+6. 用 `aliyun ecs DescribeInstances` 和 `wist-harvest once` 各验一次。
+
+> **权限不足不会让容器起不来**：`harvest` 照样启动并保持 healthy，代价是每一轮采集都
+> `Aborted`（零帧）。所以「容器 healthy」**不能**当作「权限没问题」，必须按 §5 逐条验接口。
 
 ## 1. 采集器实际调用哪些接口
 
@@ -56,7 +60,27 @@ aliyun ram CreateAccessKey --UserName harvest-readonly-<site>
 
 ## 3. 授权
 
-### 3.1 系统策略（最省事）
+### 3.1 先查现状（新账号默认零策略）
+
+```bash
+# 这个 RAM 用户当前挂了哪些策略（期望：下面三条系统策略都在）
+aliyun ram ListPoliciesForUser --UserName harvest-readonly-<site>
+
+# 这把 AccessKey 属于谁、是不是被禁用
+aliyun ram ListAccessKeys --UserName harvest-readonly-<site>
+```
+
+刚建出来的 RAM 用户**一条策略都没有**。此时分别调用两个域，会拿到**不同**的错误码，别混：
+
+| 调用 | 缺权限时的错误码 | 说明 |
+| --- | --- | --- |
+| `ecs:*` / `vpc:*` | `Forbidden.RAM` | 资源域（ECS/VPC）权限缺失 |
+| `bssopenapi.QueryAccountBill` | `NotAuthorized` | 财务域（BSS）权限缺失，**不是** `Forbidden.RAM` |
+
+> 常见漏项：资产能采、账单一直空。原因就是只挂了 ECS/VPC 只读，没挂
+> `AliyunBSSReadOnlyAccess` —— 账单走的是独立的 `bssopenapi` 域。
+
+### 3.2 系统策略（最省事）
 
 | 策略 | 覆盖 |
 | --- | --- |
@@ -73,7 +97,7 @@ aliyun ram AttachPolicyToUser --PolicyType System \
   --PolicyName AliyunBSSReadOnlyAccess --UserName harvest-readonly-<site>
 ```
 
-### 3.2 自定义最小权限（推荐）
+### 3.3 自定义最小权限（推荐）
 
 只授采集器真正调用的 5 个资产接口：
 
@@ -114,10 +138,11 @@ aliyun ram AttachPolicyToUser --PolicyType System \
 > BSS 的 action 名建议先用 RAM 的「策略模拟器」验证一次；不想确认就直接挂系统策略
 > `AliyunBSSReadOnlyAccess`。
 >
-> 另：成本契约（`harvest-cost-v1`）的 vendor 枚举目前由 `wist-cost` 维护，阿里云账单
-> 进 `wist-cost` 前需要把它的 `Vendor` 枚举扩到 `ALIYUN`；否则 manifest 会被拒收。
+> 成本走数据面：采集器发 ` CBILL: ` 帧（帧头 `wist.cost.bill.v1`，`vendor` 取
+> `ALIYUN`），由计算区的 `wist-cost` 落库 —— 网关栈不存账单。`wist-cost` 的
+> `Vendor` 枚举已包含 `ALIYUN`，不需要额外的契约适配。
 
-### 3.3 可选的收紧项
+### 3.4 可选的收紧项
 
 - **限制来源 IP**（采集器出口 IP 固定时）：
 
@@ -193,6 +218,8 @@ access_key_secret = { file = "/secrets/sec-value.yml", field = "ali_secretkey" }
 
 ### 5.1 用阿里云 CLI 验权限
 
+**验收标准：下面每一条都成功**。任何一条报错，就先回 §3.1 核对策略，不要先去查采集器。
+
 ```bash
 # 账号 ID（不需要额外权限）
 aliyun sts GetCallerIdentity
@@ -253,12 +280,20 @@ or this API doesn't support RAM. (action=DescribeInstances)
 > 集会 `Aborted`（零帧，报告里记 `[auth]`）。启动失败优先看 `harvest-bootstrap` 日志
 > （身份 / 网关 / standing），不要把两者混在一起。
 
+一个 RAM 用户可能同时有两类错误，按域排查：
+
+| 错误码 | 域 | 说明 |
+| --- | --- | --- |
+| `Forbidden.RAM` | 资源域（ECS / VPC） | 少 `ecs:Describe*` / `vpc:Describe*` |
+| `NotAuthorized` | 财务域（BSS） | 少 `bss:QueryAccountBill`：资产有数据、账单一直空 |
+
 排查顺序：
 
 1. 确认 AccessKey 属于哪个 RAM 用户（RAM → 用户 → 认证管理 → AccessKey）；
-2. `aliyun ram ListPoliciesForUser --UserName <user>` 看策略是否真的挂上；
-3. 检查 Permission Boundary / SCP / 自定义策略里的地域或资源条件；
-4. 注意 `DescribeRegions`、`GetCallerIdentity` 成功**不代表**有 `DescribeInstances` 权限。
+2. `aliyun ram ListPoliciesForUser --UserName <user>` 看策略是否真的挂上（新用户默认零策略）；
+3. **分域验**：资产用 §5.1 的 `ecs/vpc` 四条，账单用最后两条 —— 资产全绿不代表账单有权；
+4. 检查 Permission Boundary / SCP / 自定义策略里的地域或资源条件；
+5. 注意 `DescribeRegions`、`GetCallerIdentity` 成功**不代表**有 `DescribeInstances` 权限。
 
 ### 6.2 `Throttling`
 
