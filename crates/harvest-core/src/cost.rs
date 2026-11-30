@@ -1,17 +1,21 @@
-//! 成本链路：分片 + manifest（契约 `harvest-cost-v1`，权威定义在 `wist-cost` 仓）。
+//! 成本链路：账单明细 → 规范 NDJSON 分片（契约 `harvest-cost-v1` / `dataplane-cost-v1`，
+//! 权威定义在 `wist-cost` 仓）。
 //!
-//! 成本**不进数据平面**（设计说明 §7.1）：账单是事实表，O(资源×天×18 个月)，
-//! 需要按范围替换与月聚合，跟拓扑的对象/边是两套保留策略。所以这里只做两件事：
+//! 成本**不进 atlas**：账单是事实表，O(资源×天×18 个月)，需要按范围替换与月聚合，
+//! 跟拓扑的对象/边是两套保留策略。但它**和资产共用同一条数据面传输**，只是用自己的
+//! 帧标记 ` CBILL: `（资产是 ` DSNAP: `），由数据面按 `log_type` 路由到计算区的 `wist-cost`。
 //!
-//! 1. 把账单一行的标准化形状（[`CostDetail`]）写成 NDJSON 分片；
-//! 2. 写一份 manifest，声明每片的 `sha256` / 行数 / 字节数。
+//! 这里只做两件事：
 //!
-//! **分片不可变**：补采 = 新 `batch_id` + 新分片。已发布分片的字节不允许变，
-//! `sha256` 就是它的身份。
+//! 1. 把账单一行的标准化形状（[`CostDetail`]）写成**规范** NDJSON 分片
+//!    （键字母序、紧凑、行尾 `\n` —— 接收端要按同一口径重算 sha256，差一个字节都拒）；
+//! 2. 产出 manifest：声明每片的 `sha256` / 行数 / 字节数，作为一次发送的完整性凭据。
+//!
+//! **分片不可变**：补采 = 新 `batch_id` + 新分片。同一批的字节不允许变，`sha256` 就是它的身份。
 //!
 //! 三条不可协商的规则（契约 §2）在这里落地：
 //! - 金额是十进制字符串，`null`（未知）与 `"0"`（确认为零）不可互换，退款为负；
-//! - manifest 是唯一发布凭据，消费方只认 `sha256` 与行数；
+//! - 消费方只认 `sha256`、`bytes` 与行数，且三者必须对**同一段字节**成立；
 //! - `CONSUMPTION`（按日）与 `CHARGE`（按月）分范围，**不相加**。
 
 use std::collections::BTreeMap;
@@ -31,8 +35,33 @@ pub const COST_MANIFEST_SCHEMA: &str = "wist.harvest.cost.manifest.v1";
 /// 单分片默认行数。跟 `wist-cost` 的 `MAX_RANGE_ROWS`（30 万）同一个量级思路：
 /// 分片够大（少对象、少请求），又不至于大到一次读不进内存。
 pub const DEFAULT_ROWS_PER_SHARD: u64 = 20_000;
+
+/// 单分片默认字节上限：**行数到不了的时候靠它兜底**。
+///
+/// 为什么必须有这一个：每行都带 `raw`（云端账单 Item 原文），实测约 1–1.5 KB
+/// （带齐标签/组件的更长）。2 万行就是 20–30 MB，而数据面单帧上限是 32 MB
+/// （`service.max_frame_bytes`）——行数到不了上限时，字节会先到。
+/// 超了整帧被拒、这批永远凑不齐。16 MiB 给帧头和 JSON 信封留足余量。
+pub const DEFAULT_MAX_SHARD_BYTES: usize = 16 * 1024 * 1024;
+
+/// 单个范围（一批账单）的默认字节上限：128 MiB。
+///
+/// 为什么要与接收端对齐：`wist-cost` 要把一批的**所有**分片收齐才能入账，它在收字节
+/// 有上限（`--max-pending-bytes`，默认 256 MiB）。生产端必须留出余量：
+/// **`max_range_bytes` < `--max-pending-bytes`**。
+/// 超限在抓取期就报错（一帧都不发），而不是传了几十 MB 后永远卡在 503。
+pub const DEFAULT_MAX_RANGE_BYTES: u64 = 128 * 1024 * 1024;
+
 /// 一个范围最多多少行（`wist-cost` `MAX_RANGE_ROWS` 的同一上限）。
 pub const MAX_RANGE_ROWS: u64 = 300_000;
+
+/// 一段字节的 sha256（小写十六进制）。
+///
+/// 生产端（这里）与接收端（`wist-cost`）必须对**同一段字节**算摘要，
+/// 所以这个函数只接受字节，不接受结构体 —— 序列化口径不在这层决定。
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
 
 /// 计费口径。两个口径**分范围、分批次**，永不相加。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -348,7 +377,8 @@ pub struct CostManifest {
 
 /// 分片写入器：边抓边落盘，内存里只留一个分片的缓冲。
 ///
-/// 为什么传 callback 而不是返回 `Vec`：一个月的账单是 4 万行起，18 个月翻十倍；
+/// 为什么传 callback 而不是返回 `Vec`：一个月的账单行数是「资源数 × 账单项数」量级
+/// （月粒度下同一资源一个月一行），大账号也能上万行；18 个月回填还会翻十倍。
 /// 全收进内存再写会把「采得下」变成「记得下」的问题。
 pub struct CostShardWriter {
     root: PathBuf,
@@ -359,9 +389,20 @@ pub struct CostShardWriter {
     batch_id: String,
     request_ids: Vec<String>,
     rows_per_shard: u64,
-    buffer: Vec<CostDetail>,
+    /// 单分片字节上限（到量即切，不等行数）。
+    max_shard_bytes: usize,
+    /// 整个范围的字节上限（含已落盘的全部分片），超了一帧也不发。
+    max_range_bytes: u64,
+    /// 本范围已落盘分片的字节合计。
+    range_bytes: u64,
+    /// 缓冲的不是结构体而是**已序列化好的规范行**：`push` 时就定型，
+    /// 这样切分可以按真实字节数判断，也保证「写进文件的就是发出去的」。
+    buffer: Vec<Vec<u8>>,
+    buffer_bytes: usize,
     shards: Vec<CostShard>,
     total_rows: u64,
+    /// 数据面直发用：收尾后把暂存目录留给调用方，Drop 不删。
+    keep_staging: bool,
 }
 
 impl CostShardWriter {
@@ -382,9 +423,14 @@ impl CostShardWriter {
             batch_id: batch_id.into(),
             request_ids: Vec::new(),
             rows_per_shard: DEFAULT_ROWS_PER_SHARD,
+            max_shard_bytes: DEFAULT_MAX_SHARD_BYTES,
+            max_range_bytes: DEFAULT_MAX_RANGE_BYTES,
+            range_bytes: 0,
             buffer: Vec::new(),
+            buffer_bytes: 0,
             shards: Vec::new(),
             total_rows: 0,
+            keep_staging: false,
         }
     }
 
@@ -416,8 +462,30 @@ impl CostShardWriter {
         self
     }
 
-    /// 收一行。缓冲满了就落一片。
+    /// 单分片字节上限。`0` 视为不限制（只按行数切），**不推荐**：数据面有帧上限。
+    pub fn with_max_shard_bytes(mut self, bytes: usize) -> Self {
+        self.max_shard_bytes = bytes;
+        self
+    }
+
+    /// 整个范围的字节上限。`0` 视为不限制，**不推荐**：接收端有在收上限。
+    pub fn with_max_range_bytes(mut self, bytes: u64) -> Self {
+        self.max_range_bytes = bytes;
+        self
+    }
+
+    /// 收一行。缓冲到「行数上限」或「字节上限」就落一片。
+    ///
+    /// 行在这里就序列化成规范 JSON（键字母序、紧凑、带 `\n`）：`sha256`/`bytes`
+    /// 稍后就是对这段字节算的，所以「写进文件」「算摘要」「发出去」永远是同一份字节。
     pub fn push(&mut self, detail: CostDetail) -> Result<(), HarvestError> {
+        let value = serde_json::to_value(&detail)
+            .map_err(|err| HarvestError::data_format(format!("分片行归一化失败: {err}")))?;
+        let text = serde_json::to_string(&value)
+            .map_err(|err| HarvestError::data_format(format!("分片行序列化失败: {err}")))?;
+        let mut line = text.into_bytes();
+        line.push(b'\n');
+
         self.total_rows += 1;
         if self.total_rows > MAX_RANGE_ROWS {
             return Err(HarvestError::new(
@@ -428,8 +496,10 @@ impl CostShardWriter {
                 ),
             ));
         }
-        self.buffer.push(detail);
-        if self.buffer.len() as u64 >= self.rows_per_shard {
+        self.buffer_bytes = self.buffer_bytes.saturating_add(line.len());
+        self.buffer.push(line);
+        let over_bytes = self.max_shard_bytes > 0 && self.buffer_bytes >= self.max_shard_bytes;
+        if self.buffer.len() as u64 >= self.rows_per_shard || over_bytes {
             self.flush_shard()?;
         }
         Ok(())
@@ -440,11 +510,9 @@ impl CostShardWriter {
             return Ok(());
         }
         let id = format!("{:04}", self.shards.len() + 1);
-        let mut bytes = Vec::new();
-        for row in &self.buffer {
-            serde_json::to_writer(&mut bytes, row)
-                .map_err(|err| HarvestError::data_format(format!("分片行序列化失败: {err}")))?;
-            bytes.push(b'\n');
+        let mut bytes = Vec::with_capacity(self.buffer_bytes);
+        for line in &self.buffer {
+            bytes.extend_from_slice(line);
         }
         let dir = self.staging_dir();
         std::fs::create_dir_all(&dir).map_err(|err| {
@@ -454,6 +522,20 @@ impl CostShardWriter {
             )
         })?;
         let path = dir.join(format!("{id}.ndjson"));
+        let next_range_bytes = self.range_bytes.saturating_add(bytes.len() as u64);
+        if self.max_range_bytes > 0 && next_range_bytes > self.max_range_bytes {
+            return Err(HarvestError::new(
+                crate::error::ErrorClass::Other,
+                format!(
+                    "范围 {} 要写到 {} 字节，超过 max_range_bytes = {}（接收端要在收整批才能入账，\
+                     整批收不齐就会永远卡住）。请调大接收端 `--max-pending-bytes` 与本上限，\
+                     或把该账号转对象存储导出",
+                    self.range.month_label(),
+                    next_range_bytes,
+                    self.max_range_bytes
+                ),
+            ));
+        }
         std::fs::write(&path, &bytes).map_err(|err| {
             HarvestError::new(
                 crate::error::ErrorClass::Other,
@@ -463,22 +545,46 @@ impl CostShardWriter {
         self.shards.push(CostShard {
             id,
             rows: self.buffer.len() as u64,
-            sha256: hex::encode(Sha256::digest(&bytes)),
+            sha256: sha256_hex(&bytes),
             bytes: bytes.len() as u64,
         });
+        self.range_bytes = next_range_bytes;
         self.buffer.clear();
+        self.buffer_bytes = 0;
         Ok(())
     }
 
-    /// 收尾：把暂存分片搬进最终对象键 + 原子替换 manifest，返回 manifest 路径。
+    /// 组装清单（`finish` / `finish_staged` 共用同一形状）。
+    fn build_manifest(&self) -> CostManifest {
+        CostManifest {
+            schema: COST_MANIFEST_SCHEMA.to_string(),
+            batch_id: self.batch_id.clone(),
+            range: self.range.clone(),
+            currency: self.currency.clone(),
+            period_source: self.period_source,
+            fetched_at: self.fetched_at.clone(),
+            request_ids: self.request_ids.clone(),
+            shards: self.shards.clone(),
+            total_rows: self.total_rows,
+        }
+    }
+
+    /// 收尾但**不发布到对象键**：分片留在暂存目录，由调用方逐片读出发帧。
     ///
-    /// 发布顺序（不可换）：
-    /// 1. 先写 manifest 到同目录的临时文件并 `fsync`；
-    /// 2. 再把分片从暂存目录 `rename` 到最终键；
-    /// 3. 最后 `rename` manifest——它是唯一发布凭据，最后一步生效。
+    /// **这是生产出口**（成本走数据面）。发送成功后调用方自行删目录；失败就留着排障
+    /// （下一次采集是新 `batch_id`，不会误读旧目录）。
+    pub fn finish_staged(mut self) -> Result<(PathBuf, CostManifest), HarvestError> {
+        self.flush_shard()?;
+        let manifest = self.build_manifest();
+        let dir = self.staging_dir();
+        self.keep_staging = true;
+        Ok((dir, manifest))
+    }
+
+    /// 收尾并**发布到本地对象目录**（`<root>/.../manifest.json` + 分片 rename）。
     ///
-    /// 这样**抓取失败永远不会影响已发布的字节**（分片还在暂存区）。
-    /// 同一范围重复发布就是替换：新 manifest 一生效，旧批次就不再是发布凭据。
+    /// 数据面直发之前的主干，现在只留作**离线回放 / 手工兜底**（把一批账单先落到本地，
+    /// 再用 `wist-cost ingest --manifest` 补入账）。生产链路不走这里，别再往它上面加逻辑。
     pub fn finish(mut self) -> Result<(PathBuf, CostManifest), HarvestError> {
         self.flush_shard()?;
         let manifest = CostManifest {
@@ -564,7 +670,9 @@ impl CostShardWriter {
 /// 没有正常收尾就退出时清理暂存目录（成功发布后目录已空，是空操作）。
 impl Drop for CostShardWriter {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(self.staging_dir());
+        if !self.keep_staging {
+            let _ = std::fs::remove_dir_all(self.staging_dir());
+        }
     }
 }
 
@@ -825,6 +933,45 @@ mod tests {
     }
 
     #[test]
+    fn writer_splits_by_bytes_even_when_rows_per_shard_is_huge() {
+        // 行数上限只是「大概」：每行带 `raw` 原文，真实大小不可预估。
+        // 没有字节上限时，2 万行很容易拼出 30 MB+ 的单帧，直接顶穿数据面 32 MB 帧上限。
+        let dir = tempfile::tempdir().unwrap();
+        let range = range(CostBasis::Charge, (2026, 10, 1), (2026, 10, 31));
+        // 一行的规范字节数：用同一个序列化口径算，不靠猜。
+        let one_row_bytes = {
+            let value = serde_json::to_value(detail("1.5")).unwrap();
+            let mut text = serde_json::to_string(&value).unwrap().into_bytes();
+            text.push(b'\n');
+            text.len()
+        };
+
+        let mut writer = CostShardWriter::new(
+            dir.path(),
+            range,
+            "CNY",
+            PeriodSource::CloudApi,
+            "2026-11-12T00:00:00+08:00",
+            "b-split",
+        )
+        .with_rows_per_shard(u64::MAX)
+        .with_max_shard_bytes(one_row_bytes * 3);
+
+        for _ in 0..10 {
+            writer.push(detail("1.5")).unwrap();
+        }
+        let (_, manifest) = writer.finish_staged().unwrap();
+
+        assert_eq!(manifest.total_rows, 10);
+        assert_eq!(manifest.shards.len(), 4, "10 行 / 每片最多 3 行字节 = 4 片");
+        for shard in &manifest.shards[..3] {
+            assert_eq!(shard.rows, 3, "字节到了上限就切，不等行数");
+            assert_eq!(shard.bytes as usize, one_row_bytes * 3);
+        }
+        assert_eq!(manifest.shards[3].rows, 1, "最后一片是余量");
+    }
+
+    #[test]
     fn failed_batch_never_touches_the_published_shards() {
         let dir = tempfile::tempdir().unwrap();
         let range = range(CostBasis::Charge, (2026, 10, 1), (2026, 10, 31));
@@ -963,5 +1110,82 @@ mod tests {
         }
         let err = writer.push(detail("0")).expect_err("超限必须拒");
         assert!(format!("{err}").contains("上限"), "实际：{err}");
+    }
+
+    #[test]
+    fn writer_refuses_a_range_that_would_exceed_the_receiver_pending_cap() {
+        // 接收端要把一批的全部字节收齐才能入账；超了整批永远收不齐。
+        // 生产端在抓取期就停，一帧不发。
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = CostShardWriter::new(
+            dir.path(),
+            range(CostBasis::Charge, (2026, 10, 1), (2026, 10, 31)),
+            "CNY",
+            PeriodSource::CloudApi,
+            "2026-11-12T00:00:00+08:00",
+            "b-range-cap",
+        )
+        .with_rows_per_shard(1)
+        .with_max_range_bytes(100);
+
+        let err = (0..10)
+            .map(|_| writer.push(detail("1.5")))
+            .find(|result| result.is_err())
+            .expect("超过范围字节上限后必须报错")
+            .unwrap_err();
+        assert!(format!("{err}").contains("max_range_bytes"), "{err}");
+    }
+
+    #[test]
+    fn finish_staged_keeps_the_shards_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = CostShardWriter::new(
+            dir.path(),
+            range(CostBasis::Charge, (2026, 10, 1), (2026, 10, 31)),
+            "CNY",
+            PeriodSource::CloudApi,
+            "2026-11-01T03:12:45+08:00",
+            "b-staged",
+        )
+        .with_rows_per_shard(1);
+        writer.push(detail("1")).unwrap();
+        writer.push(detail("2")).unwrap();
+
+        let (staging, manifest) = writer.finish_staged().expect("收尾应成功");
+        assert_eq!(manifest.shards.len(), 2);
+        assert_eq!(manifest.total_rows, 2);
+        // Drop 不能把暂存目录删掉：调用方还要逐片读出发帧。
+        assert!(staging.join("0001.ndjson").is_file());
+        assert!(staging.join("0002.ndjson").is_file());
+    }
+
+    #[test]
+    fn shard_lines_are_canonical_so_the_receiver_can_rehash_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = CostShardWriter::new(
+            dir.path(),
+            range(CostBasis::Charge, (2026, 10, 1), (2026, 10, 31)),
+            "CNY",
+            PeriodSource::CloudApi,
+            "2026-11-01T03:12:45+08:00",
+            "b-canon",
+        )
+        .with_rows_per_shard(1);
+        writer.push(detail("1.5")).unwrap();
+        let (staging, manifest) = writer.finish_staged().unwrap();
+
+        let raw = std::fs::read(staging.join("0001.ndjson")).unwrap();
+        let line = raw.strip_suffix(b"\n").expect("每行都以 \\n 结尾");
+        let value: serde_json::Value = serde_json::from_slice(line).unwrap();
+        // 接收端会把重解析后的值再序列化一次来算 sha256；
+        // 只有写入时就用了规范形式，两次字节才会相等。
+        assert_eq!(serde_json::to_string(&value).unwrap().as_bytes(), line);
+        // 键必须是字母序（规范形式），不是结构体字段顺序。
+        let keys: Vec<&String> = value.as_object().expect("行是对象").keys().collect();
+        let mut sorted = keys.clone();
+        sorted.sort();
+        assert_eq!(keys, sorted, "规范形式要求键按字母序");
+        // 清单里的摘要就是对这段字节算的。
+        assert_eq!(manifest.shards[0].sha256, hex::encode(Sha256::digest(&raw)));
     }
 }

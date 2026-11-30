@@ -1,20 +1,27 @@
-//! 账单：`DescribeBillDetail`（`billing.tencentcloudapi.com`，`2018-07-09`）。
+//! 账单：两种接口，按口径分：
+//!
+//! - `CHARGE`（整月账单）→ `DescribeBillResourceSummary`：**月度资源汇总**，一个资源一个月一行；
+//! - `CONSUMPTION`（按日消耗）→ `DescribeBillDetail`（`PeriodType=byDay`）：按日扣费明细。
+//!
+//! 为什么不能都用 `DescribeBillDetail`：它是按**扣费事件**给的，一个资源一个月会摊成几十行，
+//! 月账单要的是「一个资源一个月一行」，行数 / 字节 / 分页都差一个数量级。
+//! 月汇总行没有 `ComponentSet`（组件明细），金额在顶层；按日的组件明细仍然从 `DescribeBillDetail` 取。
 //!
 //! 与资产读取器的三点不同：
 //!
 //! 1. **不分地域**：账单是账号级全局接口，不带 `X-TC-Region`；
 //! 2. **单页上限 300**（1000 会被 `InvalidParameterValue #Limit` 拒掉，实测）；
-//! 3. 响应用 `Total` / `DetailSet`，不是 `TotalCount` / `XxxSet` —— 复用资产那套
+//! 3. 响应用 `Total` + `XxxSet`，不是 `TotalCount` / `XxxSet` —— 复用资产那套
 //!    分页驱动会一路拼错，所以这里单独走一份循环。
 //!
-//! 一条明细是**一次扣费事件**（`ActionType` 如 `postpay_deduct_h`），金额散在
-//! `ComponentSet[]` 里：顶层没有金额字段。所以标准化时按组件求和，全程走十进制字符串
+//! 一条 `DescribeBillDetail` 明细是**一次扣费事件**（`ActionType` 如 `postpay_deduct_h`），
+//! 金额散在 `ComponentSet[]` 里：顶层没有金额字段。所以标准化时按组件求和，全程走十进制字符串
 //! （`DecimalSum`），不碰浮点。
 
 use harvest_core::cost::{
     COST_DETAIL_SCHEMA, CostBasis, CostDetail, CostFetchStat, CostRange, DecimalSum, resource_key,
 };
-use harvest_core::error::{ErrorClass, HarvestError};
+use harvest_core::error::HarvestError;
 use serde_json::{Map, Value, json};
 
 use crate::client::{ApiAction, TencentClient, request_id};
@@ -27,10 +34,25 @@ pub const DESCRIBE_BILL_DETAIL: ApiAction = ApiAction {
     service: "billing",
 };
 
+/// 月度资源汇总（整月账单用）。
+pub const DESCRIBE_BILL_RESOURCE_SUMMARY: ApiAction = ApiAction {
+    name: "DescribeBillResourceSummary",
+    host: "billing.tencentcloudapi.com",
+    version: "2018-07-09",
+    service: "billing",
+};
+
 /// `DetailSet`。单页硬上限 300，写死并断言，避免有人「顺手调大」后被云拒绝。
 pub const PAGE_LIMIT: u64 = 300;
 pub const SET_KEY: &str = "DetailSet";
+/// 月度汇总的数组字段。
+pub const SUMMARY_SET_KEY: &str = "ResourceSummarySet";
 pub const TOTAL_KEY: &str = "Total";
+
+/// 整月账单用月汇总接口，按日消耗用扣费明细接口。
+pub fn uses_resource_summary(basis: CostBasis) -> bool {
+    matches!(basis, CostBasis::Charge)
+}
 
 /// 抓一个范围的所有明细，逐行回调（有界内存）。
 ///
@@ -45,137 +67,188 @@ where
     F: FnMut(&Map<String, Value>) -> Result<(), HarvestError>,
 {
     let month = range.month_label();
+    if uses_resource_summary(range.cost_basis) {
+        // 整月账单：一个月度汇总接口，一个资源一行。
+        paginate(
+            client,
+            &DESCRIBE_BILL_RESOURCE_SUMMARY,
+            SUMMARY_SET_KEY,
+            |offset| {
+                json!({
+                    "Month": month,
+                    "Offset": offset,
+                    "Limit": PAGE_LIMIT,
+                    // 和扣费明细一样：不带它 `Total` 会回 null。
+                    "NeedRecordNum": 1,
+                })
+            },
+            &mut on_row,
+        )
+        .await
+    } else {
+        // 按日消耗：按天粒度的扣费明细，本地按 `BillDay` 筛那一天。
+        paginate(
+            client,
+            &DESCRIBE_BILL_DETAIL,
+            SET_KEY,
+            |offset| {
+                json!({
+                    "Month": month,
+                    "PeriodType": "byDay",
+                    "Offset": offset,
+                    "Limit": PAGE_LIMIT,
+                    "NeedRecordNum": 1,
+                })
+            },
+            &mut on_row,
+        )
+        .await
+    }
+}
+
+/// 分页总数：不同接口给的类型不一样（整数 / 字符串都见过），统一接受。
+fn as_count(value: &Value) -> Option<u64> {
+    if let Some(count) = value.as_u64() {
+        return Some(count);
+    }
+    if let Some(count) = value.as_i64() {
+        return u64::try_from(count).ok();
+    }
+    value
+        .as_str()
+        .and_then(|text| text.trim().parse::<u64>().ok())
+}
+
+/// 共用的分页循环：`Total`（可选）+ 任意 `XxxSet`。
+///
+/// 实测：`DescribeBillDetail` 会回 `Total`（整数）；`DescribeBillResourceSummary`
+/// 即使带了 `NeedRecordNum` 也可能回 `null`。所以两条路都必须支持：
+///
+/// - 有 `Total`：每页必须一致，最后一页必须刚好覆盖它（空页 + 还有余额 = 分页断了）；
+/// - 没有 `Total`：短页（或空页）就是最后一页。
+///
+/// 两边都不允许静默少行。
+async fn paginate<B, F>(
+    client: &TencentClient,
+    api: &ApiAction,
+    set_key: &str,
+    mut body_for: B,
+    on_row: &mut F,
+) -> Result<CostFetchStat, HarvestError>
+where
+    B: FnMut(u64) -> Value,
+    F: FnMut(&Map<String, Value>) -> Result<(), HarvestError>,
+{
     let mut stat = CostFetchStat::default();
     let mut offset: u64 = 0;
     let mut total: Option<u64> = None;
 
     loop {
-        let body = json!({
-            "Month": month,
-            // `byDay` 给的是逐日粒度的扣费明细，日/月两种口径都从它派生，
-            // 免得同一批数据用两种粒度采出两套口径不同的行。
-            "PeriodType": "byDay",
-            "Offset": offset,
-            "Limit": PAGE_LIMIT,
-            "NeedRecordNum": 1,
-        });
-        let outcome = client.call(&DESCRIBE_BILL_DETAIL, None, &body).await?;
+        let outcome = client.call(api, None, &body_for(offset)).await?;
         stat.retries += u64::from(outcome.retries);
         if let Some(id) = request_id(&outcome.body) {
             stat.request_ids.push(id);
         }
 
-        let page_total = outcome
-            .body
-            .get(TOTAL_KEY)
-            .and_then(Value::as_i64)
-            .ok_or_else(|| {
-                HarvestError::data_format(format!(
-                    "{} 响应缺少 {TOTAL_KEY}",
-                    DESCRIBE_BILL_DETAIL.name
-                ))
-                .with_action(DESCRIBE_BILL_DETAIL.name)
-            })? as u64;
-        match total {
-            None => total = Some(page_total),
-            Some(previous) if previous != page_total => {
-                return Err(HarvestError::integrity(format!(
-                    "{} 分页总数前后不一致: 首页 {previous}，当前页 {page_total}",
-                    DESCRIBE_BILL_DETAIL.name
-                ))
-                .with_action(DESCRIBE_BILL_DETAIL.name));
+        // `Total` 不一定有（`DescribeBillResourceSummary` 不带 `NeedRecordNum` 时是 null）。
+        // 有就拿它做收尾校验，没有就靠“短页”收敛 —— 但绝不静默少行。
+        if let Some(page_total) = outcome.body.get(TOTAL_KEY).and_then(as_count) {
+            match total {
+                None => total = Some(page_total),
+                Some(previous) if previous != page_total => {
+                    return Err(HarvestError::integrity(format!(
+                        "{} 分页总数前后不一致: 首页 {previous}，当前页 {page_total}",
+                        api.name
+                    ))
+                    .with_action(api.name));
+                }
+                Some(_) => {}
             }
-            Some(_) => {}
         }
 
-        let items = outcome
-            .body
-            .get(SET_KEY)
-            .and_then(Value::as_array)
-            .ok_or_else(|| {
-                HarvestError::data_format(format!(
-                    "{} 响应缺少数组 {SET_KEY}",
-                    DESCRIBE_BILL_DETAIL.name
+        let items = match outcome.body.get(set_key).and_then(Value::as_array) {
+            Some(items) => items,
+            None => {
+                let seen: Vec<&str> = outcome
+                    .body
+                    .as_object()
+                    .map(|object| object.keys().map(String::as_str).take(16).collect())
+                    .unwrap_or_default();
+                return Err(HarvestError::data_format(format!(
+                    "{} 响应缺少数组 {set_key}，实际字段：{}",
+                    api.name,
+                    seen.join(",")
                 ))
-            })?;
+                .with_action(api.name));
+            }
+        };
 
         stat.pages += 1;
         for item in items {
             let obj = item
                 .as_object()
-                .ok_or_else(|| HarvestError::data_format(format!("{SET_KEY} 的元素不是对象")))?;
+                .ok_or_else(|| HarvestError::data_format(format!("{set_key} 的元素不是对象")))?;
             stat.rows += 1;
             on_row(obj)?;
         }
 
-        offset += items.len() as u64;
-        // 空页 + 还有余额 = 分页断了，必须当失败（少一天账单留下的是永久空洞）。
-        if items.is_empty() && offset < page_total {
-            return Err(HarvestError::integrity(format!(
-                "{} 在 offset {offset} / total {page_total} 处返回空页",
-                DESCRIBE_BILL_DETAIL.name
-            )));
-        }
-        if offset >= page_total {
-            break;
+        let page_len = items.len() as u64;
+        offset += page_len;
+        match total {
+            Some(page_total) => {
+                // 空页 + 还有余额 = 分页断了，必须当失败（少一天账单留下的是永久空洞）。
+                if page_len == 0 && offset < page_total {
+                    return Err(HarvestError::integrity(format!(
+                        "{} 在 offset {offset} / total {page_total} 处返回空页",
+                        api.name
+                    )));
+                }
+                if offset >= page_total {
+                    break;
+                }
+            }
+            // 未知总数：短页（或空页）就是最后一页。
+            None => {
+                if page_len < PAGE_LIMIT {
+                    break;
+                }
+            }
         }
     }
 
     Ok(stat)
 }
 
-/// 把一条账单明细映射成契约的 `detail` 行。
+/// 把一条账单记录映射成契约的 `detail` 行。
 ///
-/// 归日（契约 §3）：`CONSUMPTION` 取查询日；`CHARGE` 取**账单归属日** `BillDay`。
-///
-/// 为什么不是 `PayTime`：月底结算会跨零点（实测：`BillDay=2026-10-31` 的行
-/// `PayTime=2026-11-01 00:05`）。按付款时刻归日会把 10 月账单的 196 行推到 11 月 ——
-/// 而 11 月的查询根本不包含它们，两边的钱都对不上。`pay_time` 作为属性保留在行里。
+/// 两个口径走两个接口，映射也分两条：
+/// - `CHARGE`（整月）→ 月度资源汇总：一个资源一行，金额在顶层；
+/// - `CONSUMPTION`（按日）→ 扣费明细：金额在组件里，按 `BillDay` 筛那一天。
 pub fn map_detail(
     obj: &Map<String, Value>,
     range: &CostRange,
     currency: &str,
 ) -> Result<Option<CostDetail>, HarvestError> {
-    let bill_day = as_str(obj.get("BillDay"));
-    // 日范围：整月拉下来后按 `BillDay` 过滤（`byDay` 的粒度就是日）。
-    if range.cost_basis == CostBasis::Consumption {
-        let day = bill_day.get(..10).unwrap_or_default();
-        if day != range.period_start.format("%Y-%m-%d").to_string() {
-            return Ok(None);
-        }
+    if uses_resource_summary(range.cost_basis) {
+        map_summary(obj, range, currency)
+    } else {
+        map_detail_row(obj, range, currency)
     }
+}
 
-    let cost_date = match range.cost_basis {
-        CostBasis::Consumption => range.period_start.format("%Y-%m-%d").to_string(),
-        CostBasis::Charge => {
-            // `BillDay` 是账单自己的归属日；`FeeBeginTime` 兜底；都没有就无法归日。
-            let attribution = ["BillDay", "FeeBeginTime"].into_iter().find_map(|key| {
-                let value = as_str(obj.get(key));
-                let day = value.get(..10).unwrap_or_default().to_string();
-                if day.is_empty() { None } else { Some(day) }
-            });
-            attribution.ok_or_else(|| {
-                HarvestError::new(
-                    ErrorClass::DataFormat,
-                    format!(
-                        "CHARGE 范围 {} 的明细缺 BillDay / FeeBeginTime（Id={}）：无可归日",
-                        range.month_label(),
-                        as_str(obj.get("Id"))
-                    ),
-                )
-            })?
-        }
-    };
-
-    let bill_month = {
-        let raw = as_str(obj.get("BillMonth"));
-        let month = raw.get(..7).unwrap_or_default().to_string();
-        if month.is_empty() {
-            range.month_label()
-        } else {
-            month
-        }
-    };
+/// 按日扣费明细（`DescribeBillDetail`，`PeriodType=byDay`）→ 契约行。
+///
+/// 整月拉下来后只留 `BillDay` 是查询日的那一天；金额按 `ComponentSet[]` 求和
+/// （这个接口顶层没有金额字段）。
+fn map_detail_row(
+    obj: &Map<String, Value>,
+    range: &CostRange,
+    currency: &str,
+) -> Result<Option<CostDetail>, HarvestError> {
+    let cost_date = range.period_start.format("%Y-%m-%d").to_string();
+    if as_str(obj.get("BillDay")).get(..10).unwrap_or_default() != cost_date {
+        return Ok(None);
+    }
 
     let business_code = as_str(obj.get("BusinessCode"));
     let resource_id = {
@@ -189,7 +262,6 @@ pub fn map_detail(
         .cloned()
         .unwrap_or_default();
 
-    // 组件金额求和；顶层没有金额字段（实测 `DescribeBillDetail` 就是这么给的）。
     let mut real = DecimalSum::default();
     let mut cash = DecimalSum::default();
     let mut voucher = DecimalSum::default();
@@ -213,7 +285,7 @@ pub fn map_detail(
     Ok(Some(CostDetail {
         schema: COST_DETAIL_SCHEMA.to_string(),
         cost_date,
-        bill_month,
+        bill_month: range.month_label(),
         business_code: business_code.clone(),
         business_code_name: non_empty(obj, "BusinessCodeName"),
         product_code: non_empty(obj, "ProductCode"),
@@ -245,6 +317,116 @@ pub fn map_detail(
         components,
         raw: Value::Object(obj.clone()),
     }))
+}
+
+/// 月度资源汇总（`DescribeBillResourceSummary`）→ 契约行。
+///
+/// 一个资源一个月一行，**没有** `ComponentSet`：金额直接在顶层。
+fn map_summary(
+    obj: &Map<String, Value>,
+    range: &CostRange,
+    currency: &str,
+) -> Result<Option<CostDetail>, HarvestError> {
+    let start = range.period_start.format("%Y-%m-%d").to_string();
+    let end = range.period_end.format("%Y-%m-%d").to_string();
+
+    // 月汇总没有 `BillDay`：用费用区间的结束日归日；落在账期外（账单生成日）就归到月末。
+    // 下游「cost_date ∈ 范围」是硬约束，算错就会整批被拒。
+    let candidate = ["FeeEndTime", "FeeBeginTime", "PayTime"]
+        .into_iter()
+        .find_map(|key| {
+            let day = as_str(obj.get(key))
+                .get(..10)
+                .unwrap_or_default()
+                .to_string();
+            if day.len() == 10 { Some(day) } else { None }
+        });
+    let cost_date = match candidate {
+        Some(day) if day >= start && day <= end => day,
+        _ => end.clone(),
+    };
+
+    // 月汇总按资源给：`BusinessCode` 缺了就用 `ProductCode` 兜底（不能是空串，下游会拒）。
+    let business_code = {
+        let code = as_str(obj.get("BusinessCode"));
+        if code.is_empty() {
+            as_str(obj.get("ProductCode"))
+        } else {
+            code
+        }
+    };
+    let resource_id = {
+        let id = as_str(obj.get("ResourceId"));
+        if id.is_empty() { None } else { Some(id) }
+    };
+
+    let real = amount(obj, &["RealTotalCost", "RealCost"]);
+    let cash = amount(obj, &["CashPayAmount"]);
+    let voucher = amount(obj, &["VoucherPayAmount"]);
+    let incentive = amount(obj, &["IncentivePayAmount"]);
+    let transfer = amount(obj, &["TransferPayAmount"]);
+    if [&real, &cash, &voucher, &incentive, &transfer]
+        .iter()
+        .all(|value| value.is_none())
+    {
+        // 字段名猜错时绝不能“金额全是未知”地入账：宁可在这一行就失败。
+        let seen: Vec<&str> = obj.keys().map(String::as_str).take(16).collect();
+        return Err(HarvestError::data_format(format!(
+            "{} 的行没有任何可识别的金额字段（期望 RealTotalCost / CashPayAmount / …）：{}",
+            DESCRIBE_BILL_RESOURCE_SUMMARY.name,
+            seen.join(",")
+        )));
+    }
+
+    let currency_from_row = as_str(obj.get("Currency"));
+
+    Ok(Some(CostDetail {
+        schema: COST_DETAIL_SCHEMA.to_string(),
+        cost_date,
+        bill_month: range.month_label(),
+        business_code: business_code.clone(),
+        business_code_name: non_empty(obj, "BusinessCodeName"),
+        product_code: non_empty(obj, "ProductCode"),
+        product_code_name: non_empty(obj, "ProductCodeName"),
+        resource_id: resource_id.clone(),
+        resource_key: resource_key(&business_code, resource_id.as_deref()),
+        resource_name: non_empty(obj, "ResourceName"),
+        payer_uin: non_empty(obj, "PayerUin"),
+        owner_uin: non_empty(obj, "OwnerUin"),
+        pay_mode_name: non_empty(obj, "PayModeName"),
+        action_type_name: non_empty(obj, "ActionTypeName"),
+        pay_time: non_empty(obj, "PayTime"),
+        fee_begin_time: non_empty(obj, "FeeBeginTime"),
+        fee_end_time: non_empty(obj, "FeeEndTime"),
+        // 月汇总没有“一次扣费事件”的主键：不编一个，下游按 (范围, 行内容) 去重。
+        provider_detail_id: None,
+        bill_id: non_empty(obj, "BillId"),
+        order_id: non_empty(obj, "OrderId"),
+        currency: if currency_from_row.is_empty() {
+            currency.to_string()
+        } else {
+            currency_from_row.to_string()
+        },
+        real_cost: money(real)?,
+        cash_amount: money(cash)?,
+        voucher_amount: money(voucher)?,
+        incentive_amount: money(incentive)?,
+        transfer_amount: money(transfer)?,
+        components: Vec::new(),
+        raw: Value::Object(obj.clone()),
+    }))
+}
+
+/// 顶层金额字段（按顺序取第一个存在的）。
+fn amount(obj: &Map<String, Value>, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| opt(obj, key))
+}
+
+/// 顶层金额 → 规范化十进制字符串（解析不出来就报错，绝不静默归零）。
+fn money(value: Option<String>) -> Result<Option<String>, HarvestError> {
+    let mut sum = DecimalSum::default();
+    sum.add(value.as_deref())?;
+    Ok(sum.finish())
 }
 
 fn non_empty(obj: &Map<String, Value>, key: &str) -> Option<String> {
@@ -316,22 +498,48 @@ mod tests {
         .clone()
     }
 
+    /// 月度资源汇总的一条（`DescribeBillResourceSummary`：金额在顶层，没有组件）。
+    fn summary_row() -> Map<String, Value> {
+        json!({
+            "BusinessCode": "p_cvm",
+            "BusinessCodeName": "云服务器CVM",
+            "ProductCode": "sp_cvm_prepay",
+            "ProductCodeName": "云服务器-包年包月",
+            "PayModeName": "包年包月",
+            "ActionTypeName": "包年包月续费",
+            "ResourceId": "ins-example01",
+            "ResourceName": "order-api-01",
+            "PayerUin": "100041355715",
+            "OwnerUin": "100041355715",
+            "BillId": "20261001715220826682582",
+            "PayTime": "2026-11-01 00:05:02",
+            "FeeBeginTime": "2026-10-01 00:00:00",
+            "FeeEndTime": "2026-10-31 23:59:59",
+            "RealTotalCost": "12.34567800",
+            "CashPayAmount": "10.00000000",
+            "VoucherPayAmount": "1.00000000",
+            "IncentivePayAmount": "1.34567800",
+            "TransferPayAmount": "0",
+            "Currency": "CNY"
+        })
+        .as_object()
+        .unwrap()
+        .clone()
+    }
+
     #[test]
     fn a_bill_row_maps_to_the_contract_shape() {
         let row = row();
         let detail = map_detail(
             &row,
-            &range(CostBasis::Charge, (2026, 10, 1), (2026, 10, 31)),
+            &range(CostBasis::Consumption, (2026, 10, 1), (2026, 10, 1)),
             "CNY",
         )
         .unwrap()
-        .expect("整月范围不该被过滤掉");
+        .expect("查询日的行不该被过滤掉");
 
         assert_eq!(detail.schema, COST_DETAIL_SCHEMA);
-        assert_eq!(
-            detail.cost_date, "2026-10-01",
-            "CHARGE 取 BillDay（账单归属日）"
-        );
+        assert_eq!(detail.cost_date, "2026-10-01", "CONSUMPTION 取查询日");
         assert_eq!(detail.bill_month, "2026-10");
         assert_eq!(detail.business_code, "p_tcr");
         assert_eq!(detail.resource_key, "p_tcr:tcr-bxyfnocf");
@@ -369,12 +577,10 @@ mod tests {
 
     #[test]
     fn a_settlement_that_crosses_midnight_stays_in_its_bill_month() {
-        // 实测：月底结算会跨零点（BillDay 10-31，PayTime 11-01 00:05）。
+        // 实测：月底结算会跨零点（费用区间止于 10-31 23:59，PayTime 11-01 00:05）。
         // 按付款时刻归日会把 10 月账单推到 11 月，而 11 月的查询不包含这些行 ——
         // 两边的钱都对不上，且范围校验会整批拒收。
-        let mut row = row();
-        row.insert("BillDay".into(), json!("2026-10-31 00:00:00"));
-        row.insert("PayTime".into(), json!("2026-11-01 00:05:02"));
+        let row = summary_row();
         let detail = map_detail(
             &row,
             &range(CostBasis::Charge, (2026, 10, 1), (2026, 10, 31)),
@@ -382,7 +588,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert_eq!(detail.cost_date, "2026-10-31", "按账单归属日，不按付款时刻");
+        assert_eq!(detail.cost_date, "2026-10-31", "按费用区间，不按付款时刻");
         assert_eq!(
             detail.pay_time.as_deref(),
             Some("2026-11-01 00:05:02"),
@@ -391,17 +597,21 @@ mod tests {
     }
 
     #[test]
-    fn a_charge_row_without_any_attribution_date_fails_the_range() {
-        let mut row = row();
-        row.remove("BillDay");
+    fn a_monthly_row_without_any_date_lands_on_the_period_end() {
+        // 月汇总行没有逐日归属日也不能整批失败，更不能给一个范围外的日期。
+        let mut row = summary_row();
+        row.remove("FeeEndTime");
         row.remove("FeeBeginTime");
-        let err = map_detail(
+        row.remove("PayTime");
+        let detail = map_detail(
             &row,
             &range(CostBasis::Charge, (2026, 10, 1), (2026, 10, 31)),
             "CNY",
         )
-        .expect_err("没有归属日不能猜");
-        assert!(format!("{err}").contains("BillDay"), "实际：{err}");
+        .unwrap()
+        .unwrap();
+        assert_eq!(detail.cost_date, "2026-10-31");
+        assert_eq!(detail.bill_month, "2026-10");
     }
 
     #[test]
@@ -410,7 +620,7 @@ mod tests {
         row.remove("ResourceId");
         let detail = map_detail(
             &row,
-            &range(CostBasis::Charge, (2026, 10, 1), (2026, 10, 31)),
+            &range(CostBasis::Consumption, (2026, 10, 1), (2026, 10, 1)),
             "CNY",
         )
         .unwrap()
@@ -428,11 +638,79 @@ mod tests {
         bad.get_mut("ComponentSet").unwrap().as_array_mut().unwrap()[0]["RealCost"] = json!("1e5");
         let err = map_detail(
             &bad,
-            &range(CostBasis::Charge, (2026, 10, 1), (2026, 10, 31)),
+            &range(CostBasis::Consumption, (2026, 10, 1), (2026, 10, 1)),
             "CNY",
         )
         .expect_err("金额解析失败不能静默");
         assert!(format!("{err}").contains("十进制"), "实际：{err}");
+    }
+
+    #[test]
+    fn a_monthly_summary_row_maps_to_one_detail_line() {
+        let detail = map_detail(
+            &summary_row(),
+            &range(CostBasis::Charge, (2026, 10, 1), (2026, 10, 31)),
+            "CNY",
+        )
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(detail.cost_date, "2026-10-31", "按费用区间末日归日");
+        assert_eq!(detail.bill_month, "2026-10");
+        assert_eq!(detail.business_code, "p_cvm");
+        assert_eq!(detail.resource_key, "p_cvm:ins-example01");
+        // 顶层金额规范化成十进制字符串（不碰浮点，去掉尾零）。
+        assert_eq!(detail.real_cost.as_deref(), Some("12.345678"));
+        assert_eq!(detail.cash_amount.as_deref(), Some("10"));
+        assert_eq!(detail.voucher_amount.as_deref(), Some("1"));
+        assert_eq!(detail.incentive_amount.as_deref(), Some("1.345678"));
+        assert_eq!(detail.transfer_amount.as_deref(), Some("0"));
+        assert!(detail.components.is_empty(), "月汇总没有组件明细");
+        assert_eq!(detail.provider_detail_id, None, "月汇总没有扣费事件主键");
+        assert_eq!(
+            detail.bill_id.as_deref(),
+            Some("20261001715220826682582"),
+            "账单 id 仍然保留"
+        );
+    }
+
+    #[test]
+    fn a_monthly_summary_row_without_recognizable_amounts_is_an_error() {
+        // 字段名猜错时绝不能“金额全是未知”地入账：宁可这一行就失败。
+        let mut row = summary_row();
+        for key in [
+            "RealTotalCost",
+            "RealCost",
+            "CashPayAmount",
+            "VoucherPayAmount",
+            "IncentivePayAmount",
+            "TransferPayAmount",
+        ] {
+            row.remove(key);
+        }
+        let err = map_detail(
+            &row,
+            &range(CostBasis::Charge, (2026, 10, 1), (2026, 10, 31)),
+            "CNY",
+        )
+        .expect_err("没有任何金额字段必须报错");
+        assert!(format!("{err}").contains("金额字段"), "实际：{err}");
+    }
+
+    #[test]
+    fn charge_uses_the_monthly_summary_and_consumption_uses_the_daily_detail() {
+        // 行数差一个数量级：月汇总一个资源一行，逐日明细是一个资源一个月几十行。
+        assert!(uses_resource_summary(CostBasis::Charge));
+        assert!(!uses_resource_summary(CostBasis::Consumption));
+    }
+
+    #[test]
+    fn page_total_accepts_number_or_string_but_not_null() {
+        // 实测：`DescribeBillResourceSummary` 的 `Total` 可能是 null，靠短页收敛。
+        assert_eq!(as_count(&json!(535)), Some(535));
+        assert_eq!(as_count(&json!("535")), Some(535));
+        assert_eq!(as_count(&json!(null)), None);
+        assert_eq!(as_count(&json!(-1)), None);
     }
 
     #[test]

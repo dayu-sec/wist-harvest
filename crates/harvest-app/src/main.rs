@@ -4,8 +4,10 @@
 //!
 //! - `once`：跑一轮采集（租约 → 抓取 → 校验 → 发布）；
 //! - `run`：常驻调度，按 `--run-at`（默认 00:30 Asia/Shanghai）或 `--interval` 反复跑；
+//!   `--cost` 让同一进程顺带保证「上月账单采一次 + 本月天天采」（幂等，不单独起容器）；
 //! - `dry-run`：只打印生效配置与采集计划，不联网、不写 spool；
-//! - `cost`：抓一个账期范围的账单，落分片 + manifest（契约 `harvest-cost-v1`，不进数据平面）；
+//! - `cost`：抓一个账期范围的账单，按规范 NDJSON 分片发到数据平面
+//!   （帧标记 ` CBILL: `，契约 `dataplane-cost-v1`；不进 atlas）；
 //! - `diagnose`：容器 healthcheck，离线分项自检。
 
 use std::path::PathBuf;
@@ -76,6 +78,15 @@ enum Command {
         /// 启动后立即跑一轮，不等第一个定点。
         #[arg(long)]
         now: bool,
+        /// 同时采集账单（需要数据源的 `billing_account`）：上月整月采一次，昨天一天的按日消耗每天采。
+        ///
+        /// 与资产采集**同一个进程**：账单按自己的间隔检查，失败只记日志、下一拍重试，
+        /// 不影响资产轮次。不分容器——多一个进程只多一份开销，隔离在进程内已经做到了。
+        #[arg(long)]
+        cost: bool,
+        /// 账单检查间隔（默认 6h），仅在 `--cost` 时生效。
+        #[arg(long, value_name = "DUR")]
+        cost_interval: Option<String>,
     },
     /// 同栈一次性接入 + 初始授权（幂等；`run` 之前跑一次）。
     Bootstrap {
@@ -91,7 +102,7 @@ enum Command {
         #[arg(long)]
         source: PathBuf,
     },
-    /// 抓一个账期范围的账单：分片 + manifest（成本不进数据平面）。
+    /// 抓一个账期范围的账单，按分片发到数据平面（不走 atlas，用 ` CBILL: ` 帧标记）。
     Cost {
         #[arg(long)]
         config: PathBuf,
@@ -103,7 +114,8 @@ enum Command {
         /// 单日消耗（`CONSUMPTION`），格式 `YYYY-MM-DD`。
         #[arg(long, value_name = "YYYY-MM-DD")]
         day: Option<String>,
-        /// 分片根目录（默认数据源 `[cost].output_dir`，再退回 `<state_dir>/cost`）。
+        /// 暂存根目录：分片先落这里、发送成功后删除；已采集标记也写在它下面。
+        /// 默认数据源 `[cost].output_dir`，再退回 `<state_dir>/cost`。
         #[arg(long)]
         output_dir: Option<PathBuf>,
     },
@@ -152,6 +164,8 @@ fn main() {
                 shutdown_grace,
                 fresh,
                 now,
+                cost,
+                cost_interval,
             } => {
                 let scheduler = match cli::build_scheduler(
                     run_at.as_deref(),
@@ -177,6 +191,18 @@ fn main() {
                     },
                     None => Duration::from_secs(30),
                 };
+
+                // 账单（可选）：同一进程里的第二个循环，按自己的间隔问「上个月的 manifest 在不在」。
+                // 失败只记日志、下一拍重试（`cost::run_loop` 内部吃掉错误），资产轮次不受影响。
+                if cost {
+                    let cost_config = config.clone();
+                    let cost_source = source.clone();
+                    tokio::spawn(async move {
+                        let _ =
+                            harvest_app::cost::run_loop(cost_config, cost_source, cost_interval)
+                                .await;
+                    });
+                }
 
                 // `enabled` 是本地硬关；`[gateway]` 是工作授权（采什么/节奏由网关下发）。
                 // 这里单独读一次配置：读不出来要在启动期就明确失败，而不是等到第一轮。

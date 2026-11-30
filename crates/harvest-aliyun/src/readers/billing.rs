@@ -7,13 +7,19 @@
 //! 3. 金额字段在行顶层（不是组件数组），但仍是十进制字符串，走 [`DecimalSum`]，
 //!    **不碰浮点**；未知（字段缺失/空串）与 `"0"` 严格区分。
 //!
-//! 用 `Granularity=DAILY` 拉逐日明细：月口径与日口径都从同一批数据派生，
-//! 避免同一个月用两种粒度采出两套口径不同的行。
+//! 用 `Granularity` 按口径选粒度：
+//!
+//! - `CHARGE`（整月账单）→ `MONTHLY`：月账单就是**月度**数据，按天拉会把同一个资源
+//!   拆成 30 行，行数 / 字节 / 分页全部翻 30 倍；
+//! - `CONSUMPTION`（按日消耗）→ `DAILY`：一天的口径本来就是从逐日数据里取那一天。
+//!
+//! 两个口径（`CHARGE` / `CONSUMPTION`）在契约里本来就不相加，所以不存在“同一批数据
+//! 用两种粒度采出两套口径”的问题。
 
 use harvest_core::cost::{
     COST_DETAIL_SCHEMA, CostBasis, CostDetail, CostFetchStat, CostRange, DecimalSum, resource_key,
 };
-use harvest_core::error::{ErrorClass, HarvestError};
+use harvest_core::error::HarvestError;
 use serde_json::{Map, Value};
 
 use crate::client::{AliyunClient, ApiAction, request_id};
@@ -51,7 +57,7 @@ where
     loop {
         let params = [
             ("BillingCycle", month.clone()),
-            ("Granularity", "DAILY".to_string()),
+            ("Granularity", granularity_for(range.cost_basis).to_string()),
             ("IsGroupByProduct", "false".to_string()),
             ("PageNum", page.to_string()),
             ("PageSize", PAGE_LIMIT.to_string()),
@@ -153,11 +159,23 @@ where
     Ok(stat)
 }
 
+/// 账单粒度：整月就是月粒度，按日才是日粒度。
+///
+/// 这一条直接决定行数：月粒度下一台机器一个月一行，日粒度下是 30 行。
+fn granularity_for(basis: CostBasis) -> &'static str {
+    match basis {
+        CostBasis::Charge => "MONTHLY",
+        CostBasis::Consumption => "DAILY",
+    }
+}
+
 /// 把一条账单明细映射成契约的 `detail` 行。
 ///
-/// 归日（契约 §3）：`CONSUMPTION` 取查询日；`CHARGE` 取**账单归属日** `BillingDate`。
-/// 阿里云的 `QueryAccountBill`（`Granularity=DAILY`）把归属日放在 `BillingDate` 上，
-/// 没有 `PayTime` 参与归日 —— 与腾讯云「不能用 PayTime 归日」的结论一致。
+/// 归日（契约 §3）：
+/// - `CONSUMPTION` 取查询日（逐日粒度，按天筛）；
+/// - `CHARGE` 取**账单归属日** `BillingDate`；月粒度聚合行通常没有逐日归属日，
+///   就算有也可能落在账期之外（账单生成日），这两种都归到**账期末日**，
+///   保证下游 `cost_date ∈ 范围` 一定成立。
 pub fn map_detail(
     obj: &Map<String, Value>,
     range: &CostRange,
@@ -168,37 +186,30 @@ pub fn map_detail(
         raw.get(..10).unwrap_or_default().to_string()
     };
 
-    if range.cost_basis == CostBasis::Consumption
-        && bill_day != range.period_start.format("%Y-%m-%d").to_string()
-    {
+    let start_label = range.period_start.format("%Y-%m-%d").to_string();
+    let end_label = range.period_end.format("%Y-%m-%d").to_string();
+
+    if range.cost_basis == CostBasis::Consumption && bill_day != start_label {
         return Ok(None);
     }
 
+    // 月粒度的聚合行不一定带逐日归属日；就算带了，也可能是账单生成日（落在账期外）。
+    // 两种都归到账期末日 —— 下游「cost_date ∈ 范围」是硬约束，算错就会整批被拒。
     let cost_date = match range.cost_basis {
-        CostBasis::Consumption => range.period_start.format("%Y-%m-%d").to_string(),
+        CostBasis::Consumption => start_label.clone(),
         CostBasis::Charge => {
-            if bill_day.is_empty() {
-                return Err(HarvestError::new(
-                    ErrorClass::DataFormat,
-                    format!(
-                        "CHARGE 范围 {} 的明细缺 BillingDate（InstanceID={}）：无可归日",
-                        range.month_label(),
-                        as_str(obj.get("InstanceID"))
-                    ),
-                ));
+            // 用 `get(..10)` 而不是切片索引：脏数据里出现多字节字符时不能 panic。
+            let day = bill_day.get(..10).unwrap_or_default();
+            let in_range =
+                day.len() == 10 && day >= start_label.as_str() && day <= end_label.as_str();
+            if in_range {
+                day.to_string()
+            } else {
+                end_label.clone()
             }
-            bill_day.clone()
         }
     };
-
-    let bill_month = {
-        let month = bill_day.get(..7).unwrap_or_default().to_string();
-        if month.is_empty() {
-            range.month_label()
-        } else {
-            month
-        }
-    };
+    let bill_month = range.month_label();
 
     let business_code = as_str(obj.get("ProductCode"));
     let resource_id = {
@@ -279,6 +290,7 @@ fn opt(obj: &Map<String, Value>, key: &str) -> Option<String> {
 mod tests {
     use super::*;
     use chrono::NaiveDate;
+    use harvest_core::error::ErrorClass;
     use harvest_core::model::Vendor;
     use serde_json::json;
 
@@ -346,15 +358,36 @@ mod tests {
         let r = range(CostBasis::Charge, "2026-10-01", "2026-10-31");
         let detail = map_detail(&row(), &r, "CNY").unwrap().unwrap();
         assert_eq!(detail.cost_date, "2026-10-15");
+        assert_eq!(detail.bill_month, "2026-10");
     }
 
     #[test]
-    fn a_charge_row_without_a_billing_date_fails_the_range() {
+    fn a_monthly_charge_row_without_a_billing_date_lands_on_the_period_end() {
+        // 月粒度聚合行通常没有逐日归属日；不能因此整批失败，也不能给一个范围外的日期。
         let mut obj = row();
         obj.remove("BillingDate");
         let r = range(CostBasis::Charge, "2026-10-01", "2026-10-31");
-        let err = map_detail(&obj, &r, "CNY").unwrap_err();
-        assert!(err.message.contains("BillingDate"), "{}", err.message);
+        let detail = map_detail(&obj, &r, "CNY").unwrap().unwrap();
+        assert_eq!(detail.cost_date, "2026-10-31");
+        assert_eq!(detail.bill_month, "2026-10");
+    }
+
+    #[test]
+    fn a_charge_row_with_a_date_outside_the_range_lands_on_the_period_end() {
+        // 月账单可能带账单生成日（11-01），它不在 10 月账期内；下游要求 cost_date ∈ 范围。
+        let mut obj = row();
+        obj.insert("BillingDate".into(), json!("2026-11-01"));
+        let r = range(CostBasis::Charge, "2026-10-01", "2026-10-31");
+        let detail = map_detail(&obj, &r, "CNY").unwrap().unwrap();
+        assert_eq!(detail.cost_date, "2026-10-31");
+        assert_eq!(detail.bill_month, "2026-10");
+    }
+
+    #[test]
+    fn charge_asks_for_monthly_granularity_and_consumption_for_daily() {
+        // 行数直接由粒度决定：月粒度一台资源一个月一行，日粒度是 30 行。
+        assert_eq!(granularity_for(CostBasis::Charge), "MONTHLY");
+        assert_eq!(granularity_for(CostBasis::Consumption), "DAILY");
     }
 
     #[test]

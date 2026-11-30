@@ -60,37 +60,71 @@ wist-harvest ──DSNAP 快照帧（schema=atlas.in.inventory.v1）──► wa
   阿里云 `access_key_id`/`access_key_secret`），core 只负责「从哪读」与脱敏；
 - `[vendor_options]` 由厂商 crate 强类型解析（`deny_unknown_fields`），core 不解析。
 
-## 成本链路（并列主干，不进数据平面）
+## 成本链路（走数据平面，独立帧标记）
 
 成本不是资产的一类：它是事实表，O(资源×天×18 个月)，要按范围替换与月聚合，
-所以**不走数据平面**（设计 §7.1）。harvest 只做「云 → 分片 + manifest」，
-`wist-cost` 在计算区按 manifest 入账，atlas 不参与。
+所以**不进 atlas**。但它和资产**共用同一条数据面传输**，只是用**自己的帧标记** ` CBILL: `
+（资产是 ` DSNAP: `），由数据面按 `log_type` 路由到计算区的 `wist-cost`。
 
 | 类型 | 云 API | 备注 |
 | --- | --- | --- |
-| 账单明细（腾讯云） | `billing.DescribeBillDetail`（2018-07-09） | 单页上限 **300**（1000 会被 `#Limit` 拒）；按 `bill_month` 整月拉一遍，日口径在本地筛 |
-| 账单明细（阿里云） | `business.QueryAccountBill`（2017-12-14） | 按 `BillingCycle` 整月拉一遍（`Granularity=DAILY`），日口径在本地按 `BillingDate` 筛 |
+| 账单明细（腾讯云·按日） | `billing.DescribeBillDetail`（2018-07-09） | 单页上限 **300**（1000 会被 `#Limit` 拒）；`PeriodType=byDay`，日口径在本地按 `BillDay` 筛 |
+| 账单明细（腾讯云·整月） | `billing.DescribeBillResourceSummary`（2018-07-09） | **月度资源汇总**：一个资源一个月一行，金额在顶层 |
+| 账单明细（阿里云） | `business.QueryAccountBill`（2017-12-14） | 月账单用 `Granularity=MONTHLY`（一个资源一个月一行）；按日消耗用 `DAILY`，日口径在本地按 `BillingDate` 筛 |
 | 账单（AWS） | — | **尚未实现**：`cost` 会明确报错，不会静默按其它厂商跑 |
 
 ```bash
 # 整月账单（CHARGE），默认上一个自然月
-wist-harvest cost --config ... --source ... --month 2026-10 --output-dir /data/cost
+wist-harvest cost --config ... --source ... --month 2026-10
 
 # 单日消耗（CONSUMPTION）
-wist-harvest cost --config ... --source ... --day 2026-10-15 --output-dir /data/cost
+wist-harvest cost --config ... --source ... --day 2026-10-15
+
+# 常驻：每个月采一次上月的整月账单 + 每天采一次昨天的按日消耗（幂等，重启安全；栈里用的就是这个）
+# 不单独起容器：同一个 `run` 进程里多一个循环，失败只影响账单、不影响资产。
+wist-harvest run --config ... --source ... --cost --cost-interval 6h
 ```
 
-产物（与 `wist-cost` 的 `ShardKeyLayout` 逐字一致）：
+`cost` 是「一次一个范围」，**把跑哪个月/哪一天的选择权留在调用方**；
+`run --cost` 是它的常驻外壳：每 `--cost-interval`（默认 6h）检查两个目标，
+各自看「已采集标记在不在」，不在就采一次：
+
+| 目标 | 范围 | 频率 |
+| --- | --- | --- |
+| 上个月整月账单 | `CHARGE` 上月 1 日 ~ 月末 | **只采一次**（账期已结束） |
+| 本月费用 | `CONSUMPTION` 昨天一天 | **每天一个新范围**，所以本月的数天天在涨 |
+
+“本月累计” = 本月各日 `CONSUMPTION` 的加总；与上月的 `CHARGE` **永不相加**
+（两个口径本来就不可互换）。两者都是**替换**语义：同一个范围重采不会翻倍。
+
+`--cost` 也受 `[service] enabled` 这个本地硬开关约束（和资产同一口径：关掉后重启即生效，
+账单不会在“已停采集”的站点上继续往外拉）。
+
+### 发出去的是什么
+
+一个账期按「`rows_per_shard` 行」或「`max_shard_bytes` 字节」**先到先切**成 N 片，每片一帧：
 
 ```
-<output_dir>/cost/{vendor}/{cost_basis}/{yyyy}/{MM}/0001.ndjson
-<output_dir>/cost/{vendor}/{cost_basis}/{yyyy}/{MM}/manifest.json
+<长度> {"schema":"wist.cost.bill.v1","agent":"<source_code>","ts":"<fetched_at>","seq":n} CBILL: <分片正文>
 ```
 
-发布顺序是**先暂存、后入位**：抓取期间分片只落在同目录的 `.staging-<batch_id>/`，
-完整抓完才 `rename` 进最终键，manifest 最后原子替换。所以**抓取失败永远不会改写
-已发布的字节**（旧 manifest 与旧分片保持有效）；同一范围重发若分片数变少，
-旧的高序号分片会被清掉，不留孤儿。
+分片正文 = `batch_id` + 六元组 `range` + `chunk{index,total,rows,bytes,sha256}` + `total_rows` + `lines[]`。
+契约（含完整性判定与重放语义）：
+[`wist-cost/contracts/dataplane-cost-v1/`](../wist-cost/contracts/dataplane-cost-v1/README.md)。
+
+- **规范 JSON**：每行按 `serde_json::Value` 序列化（**键字母序**、紧凑）+ `\n`；
+  `sha256`/`bytes` 就是对这段字节算的。接收端重算必须逐字节相等。
+- **发送前本地复核**：读回分片后重算一遍规范字节，与 manifest 的 `sha256`/`bytes`/行数
+  逐项比对；不一致**不发**（否则要等最后一片收齐才被接收端拒，前面 N-1 片白传）。
+- **帧长上限**：单帧必须放得进 `service.max_frame_bytes`（默认 32 MB）。分片切分时
+  按 `[cost].max_shard_bytes`（默认 16 MiB）先切，发送前还会预检所有分片，不会“传到一半才报错”。
+- **整批字节上限**：`[cost].max_range_bytes`（默认 128 MiB）。接收端要把整批收齐才能入账，
+  它的在收上限是 256 MiB；生产端更小才能保证一批总能放得下。超限在抓取期报错，一帧不发。
+- **空账期也要发一帧**（`rows=0`、空 `lines`）：下游才能区分「没采」与「确实是 0 元」。
+- 分片先落**暂存目录**，全部发成功后才删；发送失败就留着排障（下次是新 `batch_id`，
+  2 小时以上的遗留暂存目录会在下一次采集时清掉）。不再向对象目录发布 `manifest.json`。
+- **已采集标记**：`<root>/sent/<vendor>/<basis>/<period_start>_<period_end>.json`，里面记
+  `collected_at` 与 `batch_id`（对账用）。删掉它 = 允许重采（重采是替换语义）。
 
 三条不能松的口子：分片**不可变**（补采 = 新 `batch_id`）、金额全程十进制字符串
 （`DecimalSum`，不碰浮点；**解析不出来就报错**，绝不静默归零）、`null`（未知）与
@@ -378,8 +412,8 @@ spool/state 目录可写、数据平面端点可解析、是否有可续跑 spoo
 
 - **AWS 的成本链路**（CUR / Cost Explorer）—— `cost` 对 AWS 会明确报错；
   接入前需要和 `wist-cost` 一起把契约里的 `vendor` 枚举与账单口径定版；
-- **`wist-cost` 的 vendor 枚举**目前只认 `TENCENT_CLOUD`：阿里云账单 manifest 需要它扩到
-  `ALIYUN`，否则 `cost` 产物会被消费方拒收；
+- **`wist-cost` 的 vendor 枚举**已扩到 `ALIYUN`（`wist-cost` 0.3.0 起）；同版本发布两侧，
+  否则阿里云账单 manifest 会被旧消费方拒收；
 - 成本：18 个月回填的编排（现在是「一个范围跑一次」，外层脚本串）；COS 直传（现在只写本地目录）；
 - `exposure` 组（安全组 + 规则、路由、对等连接、NAT/CCN、CLB）；
 - `env_ref` 的语义（设计 §9 缺口 3）：当前按配置直传，不做账号/项目/VPC 的切分推导；
@@ -392,6 +426,9 @@ spool/state 目录可写、数据平面端点可解析、是否有可续跑 spoo
 - 调度：没有持久化"连续失败次数"，重启后退避从第 1 级重新开始；
 - AWS 的联调：真实签名/分区/STS 临时凭据（目前用固定向量 + mock 验证）；
   腾讯云的 `DescribeVpcs`/`DescribeSubnets` 字符串分页参数仍需真实账号确认；
+  腾讯云 `DescribeBillResourceSummary` 的金额字段名（`RealTotalCost` 等）与行粒度也要跟真实账单核对——
+  字段名不对会在第一行直接报错（不会静默入一份“金额未知”的账）；
 - 阿里云的联调：RPC 签名用固定向量 + mock 验证，仍需真实账号确认地域/字段形状；
-  `QueryAccountBill` 的 `Granularity=DAILY` 与按 `InstanceID` 聚合粒度也需要真实账单核对；
+  `QueryAccountBill` 的 `Granularity`（月账单 `MONTHLY` / 按日 `DAILY`）与按 `InstanceID`
+  的聚合粒度也需要真实账单核对；
 - 单帧上限超限时的下游分片组装（设计 §9 缺口 2）。

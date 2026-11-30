@@ -24,7 +24,7 @@
 | `SUB_NET` | `vpc.DescribeVSwitches` | `vpc:DescribeVSwitches` |
 | 账号身份（覆盖范围 / 退役判定） | `sts.GetCallerIdentity` | 不需要授权 |
 
-成本链路（只有跑 `cost` 子命令才用）：
+成本链路（`cost` 子命令 / `run --cost` 常驻循环；走数据面，帧标记 ` CBILL: `）：
 
 | 数据 | 阿里云 API | RAM action |
 | --- | --- | --- |
@@ -166,6 +166,8 @@ ali_secretkey: ...
 ```yaml
 HARVEST_VENDOR: ALIYUN
 HARVEST_SOURCE_CODE: aliyun-prod
+# 账单账号 ID（阿里云 AccountId）：只有 cost 子命令使用
+HARVEST_BILLING_ACCOUNT: "1234567890"
 ```
 
 栈会渲染成：
@@ -204,7 +206,10 @@ aliyun vpc DescribeEipAddresses --RegionId cn-hangzhou --PageSize 1
 aliyun vpc DescribeVpcs --RegionId cn-hangzhou --PageSize 1
 aliyun vpc DescribeVSwitches --RegionId cn-hangzhou --PageSize 1
 
-# 账单（只有 cost 需要）
+# 账单（只有 cost 需要）——月账单看月粒度（一个资源一个月一行）
+aliyun bssopenapi QueryAccountBill --BillingCycle 2026-10 \
+  --Granularity MONTHLY --PageNum 1 --PageSize 1 --IsGroupByProduct false
+# 按日消耗看日粒度（日口径在本地按 BillingDate 筛）
 aliyun bssopenapi QueryAccountBill --BillingCycle 2026-10 \
   --Granularity DAILY --PageNum 1 --PageSize 1 --IsGroupByProduct false
 ```

@@ -3,6 +3,46 @@
 本文件记录 `wist-harvest` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.9.0-alpha] - 2026-11-29
+
+- **账单改为发到数据面**：不再写本地 `manifest.json`/对象目录，与资产共用同一条 TCP 传输，
+  但用自己的帧标记 ` CBILL: `（资产是 ` DSNAP: `），由数据面按 `log_type` 路由到计算区的 `wist-cost`。
+  契约：`wist-cost/contracts/dataplane-cost-v1/`。
+- **分片行改为规范 JSON**：按 `serde_json::Value` 序列化（键字母序、紧凑）+ `\n`，
+  `sha256`/`bytes` 对这段字节计算——与接收端的重算口径逐字节一致
+  （之前用结构体默认序列化，字段顺序是定义顺序，两边算出的摘要会对不上）。
+- **空账期发一个空分片**（`rows=0`）：下游才能区分「没采」与「确实是 0 元」。
+- **月账单改用月度汇总**（两家云都改了）：
+  - 阿里云 `CHARGE` → `Granularity=MONTHLY`，`CONSUMPTION` → `DAILY`；
+  - 腾讯云 `CHARGE` → `DescribeBillResourceSummary`（月度资源汇总），`CONSUMPTION` → `DescribeBillDetail`（`byDay`）。
+  按天拉月帐会把行数 / 字节 / 分页全翻一个数量级。月汇总行没有组件明细（金额在顶层），
+  组件明细只在按日口径里有。
+- **分片有字节上限**：`[cost].max_shard_bytes`（默认 16 MiB）与 `rows_per_shard` 先到先切。
+  每行带 `raw` 原文，大小不可预估；只按行数切会拼出超 32 MB 的单帧，被数据面拒掉、
+  该账期永远凑不齐。
+- **范围有字节上限**：`[cost].max_range_bytes`（默认 128 MiB）。接收端要把整批收齐才能入账
+  （在收上限 256 MiB），生产端超限就在抓取期报错、一帧不发——否则传了几十 MB 后
+  永远卡在 503，而且 harvest 还以为“发送成功”。
+- **发送前本地复核 + 帧长预检**：读回分片后重算规范字节，与 manifest 的 `sha256`/`bytes`/
+  行数逐项比对，不一致不发；并按 `service.max_frame_bytes` 预检所有分片。
+  否则要等最后一片收齐才被接收端拒，前面 N-1 片白传、整月白抓。
+- **上月一次、本月天天**：常驻循环每拍采两个范围，各自幂等——
+  上月整月账单（`CHARGE`）**只采一次**（账期已结束）；本月按日消耗（`CONSUMPTION`）
+  采**昨天一天**，每天一个新范围，所以本月的数天天在更新（“本月累计” = 各日加总，
+  与上月的 `CHARGE` 永不相加）。
+- **已采集标记改为文件**：`<root>/sent/<vendor>/<basis>/<period_start>_<period_end>.json`，
+  里面记 `collected_at`、`batch_id`、`frames`/`shards`/`rows`（对账用）。
+  数据面直发后本地没有 manifest 可查，`run --cost` 改看这个标记；删掉即允许重采（替换语义）。
+- **失败边界**：分片先落暂存目录，全部发送成功后才删；发送失败留着排障（下次是新 `batch_id`），
+  2 小时以上的遗留暂存目录会在下一次采集时清掉（不再无限攒）。
+- **`run --cost`：账单进了常驻进程，不再需要单独的容器或外部 cron。**
+  `run` 启动时（`--cost` 打开时）在同一个进程里再开一个循环，每 `--cost-interval`
+  （默认 6h）检查两个目标：上月整月账单采过没、昨天的按日消耗采过没，没采过就采。
+  账单失败只记日志、下一拍重试，**不影响资产轮次**；数据源没 `billing_account`
+  时这个循环直接停掉，所以 `--cost` 可以无条件传。
+  它也受 `[service] enabled` 这个本地硬开关约束（急停时账单不会继续往外拉），
+  配置写错不再被当成“没配成本”静默停掉（会打 `cost: degraded` 并每拍重试）。
+
 ## [0.8.1-alpha] - 2026-11-20
 
 - docs：新增 [`docs/aliyun-account.md`](docs/aliyun-account.md)——RAM 只读账号创建、最小权限

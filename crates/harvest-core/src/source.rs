@@ -130,8 +130,9 @@ pub trait Sink: Send + Sync {
 
 /// 成本链路的厂商入口（与资产 `Source` 并列，但输出形态不同）。
 ///
-/// 成本不进数据平面：厂商只负责「拉一页账单 → 交给回调」。分片、manifest、
-/// 金额累加都在 `harvest-core::cost`，所以这里只返回统计。
+/// 厂商只负责「拉一页账单 → 交给回调」。分片、manifest、帧封装与金额累加都在
+/// `harvest-core::cost` / `harvest-app::cost`；成本**不进 atlas**，但和资产共用
+/// 同一条数据面传输（自己的帧标记 ` CBILL: `），所以这里只返回统计。
 #[async_trait]
 pub trait CostSource: Send + Sync {
     async fn fetch_cost(

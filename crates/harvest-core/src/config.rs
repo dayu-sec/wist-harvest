@@ -680,24 +680,37 @@ fn default_env_ref() -> String {
     "prod".to_string()
 }
 
-/// 成本链路（契约 `harvest-cost-v1`）。
+/// 成本链路配置（契约 `harvest-cost-v1` / `dataplane-cost-v1`）。
 ///
-/// 成本不走数据平面，所以这里只有「分片写到哪、用什么币种」两种配置，
-/// 不涉及 sink / 帧大小。
+/// 成本走数据平面（帧标记 ` CBILL: `），所以除了「分片写到哪、用什么币种」，
+/// 还有切分尺寸：数据面单帧有上限，分片就必须有字节上限。
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CostConfig {
     /// 币种（契约要求三位大写）。国内账号是 CNY；组件上带 `Currency` 时以组件为准。
     #[serde(default = "default_cost_currency")]
     pub currency: String,
-    /// 分片根目录。`None` = `<state_dir>/cost`。
+    /// 暂存根目录。`None` = `<state_dir>/cost`。
     ///
-    /// 目录布局必须与 `wist-cost` 的 `ShardKeyLayout` 逐字一致，否则消费方找不到分片。
+    /// 分片先落这里（`.staging-<batch_id>/`），发送成功才删；已采集标记也写在它下面。
     #[serde(default)]
     pub output_dir: Option<PathBuf>,
-    /// 单分片行数。默认 20000（分片够大少对象，又不至于一次读不进内存）。
+    /// 单分片行数上限。默认 20000。
     #[serde(default = "default_rows_per_shard")]
     pub rows_per_shard: u64,
+    /// 单分片**字节**上限，默认 16 MiB。两者先到先切。
+    ///
+    /// 不能只靠行数：每行带 `raw` 原文，大小不可预估；而数据面单帧上限是 32 MB。
+    #[serde(default = "default_max_shard_bytes")]
+    pub max_shard_bytes: usize,
+    /// **整个范围**（一批账单）的字节上限，默认 128 MiB。
+    ///
+    /// 这是与接收端对齐的那一个数：`wist-cost` 在收批次的总字节有上限
+    /// （`--max-pending-bytes`，默认 256 MiB），一批全部收齐才能入账。
+    /// 生产端必须留出余量 —— **`max_range_bytes` < `--max-pending-bytes`**。
+    /// 超限在抓取期就报错（不发一帧），而不是发了几十 MB 之后永远卡在 503。
+    #[serde(default = "default_max_range_bytes")]
+    pub max_range_bytes: u64,
 }
 
 fn default_cost_currency() -> String {
@@ -708,12 +721,22 @@ fn default_rows_per_shard() -> u64 {
     crate::cost::DEFAULT_ROWS_PER_SHARD
 }
 
+fn default_max_shard_bytes() -> usize {
+    crate::cost::DEFAULT_MAX_SHARD_BYTES
+}
+
+fn default_max_range_bytes() -> u64 {
+    crate::cost::DEFAULT_MAX_RANGE_BYTES
+}
+
 impl Default for CostConfig {
     fn default() -> Self {
         Self {
             currency: default_cost_currency(),
             output_dir: None,
             rows_per_shard: default_rows_per_shard(),
+            max_shard_bytes: default_max_shard_bytes(),
+            max_range_bytes: default_max_range_bytes(),
         }
     }
 }

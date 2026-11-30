@@ -23,14 +23,18 @@ regions = "auto"
 # cn-beijing  = "华北2（北京）"
 
 # 账单账号 ID（阿里云是账号 ID，不是 AccessKeyId）。
-# 账单接口按它记账，跟凭据没有推导关系，所以必须显式写；只有跑 `cost` 子命令时才必需。
+# 账单接口按它记账，跟凭据没有推导关系，所以必须显式写；没配时 `cost` / `run --cost` 都不工作。
 billing_account = "1234567890"
 
-# 成本链路（契约 harvest-cost-v1）。不走数据平面，只写分片 + manifest。
+# 成本链路（走数据面，帧标记 ` CBILL: `；契约 dataplane-cost-v1）。
 [cost]
 currency = "CNY"
-# output_dir 不写就落到 <state_dir>/cost
+# output_dir 不写就落到 <state_dir>/cost（分片暂存 + 已采集标记）
 rows_per_shard = 20000
+# 有字节上限才能保证单帧放得进数据面（默认 16 MiB；与行数先到先切）
+# max_shard_bytes = 16777216
+# 整批（一个账期）的字节上限：必须小于接收端在收上限（--max-pending-bytes，默认 256 MiB）
+# max_range_bytes = 134217728
 
 [assets]
 cloud_host = true
