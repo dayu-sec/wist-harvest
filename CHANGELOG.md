@@ -3,6 +3,14 @@
 本文件记录 `wist-harvest` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.11.0-alpha] - 2026-12-15
+
+- **上报常驻调度状态**：新增 `POST /api/v1/harvest/schedule:report`（独立端点，不改
+  v1 既有 `deny_unknown_fields` 报文），上报上次自动轮次结果（定时 / 重试，不含页面
+  「立即采集」）与下次自动采集时间（含抖动）；`on_demand` / 暂停 / 未授权时下次时间为 `null`。
+  旧网关没有该端点时返回 404，采集器静默降级（不阻塞一次性工作结果上报）。
+- 升级 `wist-api` 至 0.18（新增调度状态上报报文类型）。
+
 ## [0.10.0-alpha] - 2026-12-15
 
 - **腾讯云子网 `NetworkAclId` 兜底补齐**：`DescribeSubnets` 对部分子网（如关联默认 ACL 时）

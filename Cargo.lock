@@ -547,7 +547,7 @@ dependencies = [
 
 [[package]]
 name = "harvest-aliyun"
-version = "0.10.0-alpha"
+version = "0.11.0-alpha"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -564,7 +564,7 @@ dependencies = [
 
 [[package]]
 name = "harvest-app"
-version = "0.10.0-alpha"
+version = "0.11.0-alpha"
 dependencies = [
  "chrono",
  "clap",
@@ -584,7 +584,7 @@ dependencies = [
 
 [[package]]
 name = "harvest-aws"
-version = "0.10.0-alpha"
+version = "0.11.0-alpha"
 dependencies = [
  "async-trait",
  "chrono",
@@ -602,7 +602,7 @@ dependencies = [
 
 [[package]]
 name = "harvest-core"
-version = "0.10.0-alpha"
+version = "0.11.0-alpha"
 dependencies = [
  "async-trait",
  "chrono",
@@ -619,7 +619,7 @@ dependencies = [
 
 [[package]]
 name = "harvest-tencent"
-version = "0.10.0-alpha"
+version = "0.11.0-alpha"
 dependencies = [
  "async-trait",
  "chrono",
@@ -636,7 +636,7 @@ dependencies = [
 
 [[package]]
 name = "harvest-warp"
-version = "0.10.0-alpha"
+version = "0.11.0-alpha"
 dependencies = [
  "async-trait",
  "harvest-core",
@@ -2363,9 +2363,9 @@ checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 
 [[package]]
 name = "wist-api"
-version = "0.12.0"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac2b8e31c97b73ada4b3908e56e09e2c4486cae2c3143f451579f96df8b48179"
+checksum = "826d68d2871496274d081cdc7b59a6ec6e152e9196042be66e0d82caacf37eb7"
 dependencies = [
  "serde",
  "wist-contracts",
@@ -2373,9 +2373,9 @@ dependencies = [
 
 [[package]]
 name = "wist-contracts"
-version = "0.11.0"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "36b9765a48b2cf4a9991dacd71fee9456186701dc8fccd4538400f4087494c7d"
+checksum = "97732726d32449d36557e6fb3d726fc716cb3eb69b0c3461d1ab256cef0f4cbb"
 dependencies = [
  "jumo-derive",
  "serde",

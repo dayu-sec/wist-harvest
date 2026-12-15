@@ -16,9 +16,10 @@ use chrono::{DateTime, Utc};
 use harvest_core::config::GatewaySettings;
 use harvest_core::redact;
 use wist_api::harvest_work::{
-    AckHarvestWork, HarvestCertificateRenewal, HarvestCertificateRenewed,
+    AckHarvestWork, HarvestAutoRun, HarvestCertificateRenewal, HarvestCertificateRenewed,
     HarvestEnrollmentEnvelope, HarvestEnrollmentRequest, HarvestEnrollmentStatus,
-    HarvestResultAccepted, HarvestWorkGrant, PollHarvestWork, ReportHarvestResult,
+    HarvestResultAccepted, HarvestScheduleAccepted, HarvestWorkGrant, PollHarvestWork,
+    ReportHarvestResult, ReportHarvestSchedule,
 };
 
 /// 一次接入 / 轮询用的超时；网关在栈内网，慢到这个程度就是它自己的问题。
@@ -146,6 +147,51 @@ impl GatewayClient {
             ));
         }
         serde_json::from_slice(&body).map_err(|err| format!("工作结果报文不合法：{err}"))
+    }
+
+    /// 上报常驻调度状态（上次自动轮次 / 下次定点）。
+    ///
+    /// 新端点；旧网关返回 404 时视为 `unsupported`，调用方丢弃即可 ——
+    /// 调度状态只是展示增强，不能阻塞一次性工作结果上报，也不该让采集器卡在重试上。
+    pub async fn report_schedule(
+        &self,
+        last_auto_run: Option<HarvestAutoRun>,
+        next_run_at: Option<String>,
+    ) -> Result<HarvestScheduleAccepted, String> {
+        let request = ReportHarvestSchedule::new(
+            self.worker_id.clone(),
+            self.instance_id.clone(),
+            last_auto_run,
+            next_run_at,
+            now_rfc3339(),
+        );
+        let url = format!("{}/api/v1/harvest/schedule:report", self.endpoint);
+        let response = self
+            .http
+            .post(&url)
+            .json(&request)
+            .send()
+            .await
+            .map_err(|err| format!("上报调度状态失败：{err}"))?;
+        let code = response.status();
+        if code == reqwest::StatusCode::NOT_FOUND {
+            return Ok(HarvestScheduleAccepted {
+                status: "unsupported".to_string(),
+                accepted_at: now_rfc3339(),
+            });
+        }
+        let body = response
+            .bytes()
+            .await
+            .map_err(|err| format!("读取调度状态响应失败：{err}"))?;
+        if !code.is_success() {
+            return Err(format!(
+                "上报调度状态返回 {}：{}",
+                code.as_u16(),
+                truncate(&String::from_utf8_lossy(&body), 200)
+            ));
+        }
+        serde_json::from_slice(&body).map_err(|err| format!("调度状态报文不合法：{err}"))
     }
 }
 

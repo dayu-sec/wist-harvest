@@ -19,7 +19,7 @@ use harvest_core::schedule::{
     RoundResult, RoundTrigger, ScheduleMode, Scheduler, SchedulerConfig, WakeOutcome, jitter_sample,
 };
 use tokio::task::JoinHandle;
-use wist_api::harvest_work::HarvestCadence;
+use wist_api::harvest_work::{HarvestAutoRun, HarvestCadence};
 
 pub use crate::round::RoundOutcome;
 
@@ -226,6 +226,8 @@ where
     let (work_tx, mut work_rx) = tokio::sync::mpsc::unbounded_channel::<RemoteWork>();
     // 结果上报走同一条连接：主循环把「开始/结束」交给轮询任务去发，失败在下一拍重试。
     let (report_tx, mut report_rx) = tokio::sync::mpsc::unbounded_channel::<ReportRequest>();
+    // 调度状态上报与一次性结果分开：它失败（或旧网关 404）不能阻塞结果上报。
+    let (schedule_tx, mut schedule_rx) = tokio::sync::mpsc::unbounded_channel::<ScheduleReport>();
     // 保留一个发送端：否则没有轮询任务时 `recv()` 立刻返回 None，主循环会空转。
     let _work_keepalive = work_tx.clone();
     if let Some(plan) = opts.work.clone() {
@@ -246,6 +248,8 @@ where
             let mut connected_at: Option<std::time::Instant> = None;
             let mut pending_reports: std::collections::VecDeque<ReportRequest> =
                 std::collections::VecDeque::new();
+            let mut pending_schedule: Option<ScheduleReport> = None;
+            let mut schedule_unsupported = false;
             loop {
                 // 定期重连：让「续期 / 重新读 CA / 重新验名」不依赖启动时机（见 RECONNECT_EVERY）。
                 if connected_at.is_some_and(|at| at.elapsed() >= RECONNECT_EVERY) {
@@ -393,6 +397,10 @@ where
                     pending_reports.push_back(report);
                 }
                 flush_reports(gateway, &mut pending_reports).await;
+                while let Ok(report) = schedule_rx.try_recv() {
+                    pending_schedule = Some(report);
+                }
+                flush_schedule(gateway, &mut pending_schedule, &mut schedule_unsupported).await;
                 let wait = tokio::time::sleep(plan.gateway.poll_interval());
                 tokio::pin!(wait);
                 loop {
@@ -402,6 +410,11 @@ where
                             let Some(report) = incoming else { break };
                             pending_reports.push_back(report);
                             flush_reports(gateway, &mut pending_reports).await;
+                        }
+                        incoming = schedule_rx.recv() => {
+                            let Some(report) = incoming else { break };
+                            pending_schedule = Some(report);
+                            flush_schedule(gateway, &mut pending_schedule, &mut schedule_unsupported).await;
                         }
                     }
                 }
@@ -420,6 +433,9 @@ where
     let mut pending_one_shot: std::collections::VecDeque<RemoteOneShot> =
         std::collections::VecDeque::new();
     let mut started_one_shot: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // 常驻调度状态：上次自动轮次由本地记录，每次上报时带上（重启后为 None，网关保留历史）。
+    let mut last_auto_run: Option<HarvestAutoRun> = None;
+    let mut schedule_sent = false;
     tokio::pin!(shutdown);
 
     loop {
@@ -518,7 +534,8 @@ where
                     .filter(|task| !started_one_shot.contains(&task.work_id))
                     .collect();
                 // ② cadence：只有变了才重建调度器。
-                if update.cadence != applied_cadence {
+                let cadence_changed = update.cadence != applied_cadence;
+                if cadence_changed {
                     applied_cadence = update.cadence;
                     match update.cadence {
                         Some(cadence) => match scheduler_config(cadence) {
@@ -547,6 +564,18 @@ where
                             ));
                         }
                     }
+                }
+                // ③ 调度状态回报：cadence 变了或首次收到授权时刷新「下次自动采集」。
+                if cadence_changed || !schedule_sent {
+                    let _ = schedule_tx.send(ScheduleReport {
+                        last_auto_run: last_auto_run.clone(),
+                        next_run_at: next_schedule_at(
+                            scheduled,
+                            effective.load(std::sync::atomic::Ordering::SeqCst),
+                            &scheduler,
+                        ),
+                    });
+                    schedule_sent = true;
                 }
             }
             Event::Timer => {
@@ -601,6 +630,7 @@ where
                     }
                 };
                 let finished_at = Utc::now();
+                let is_auto = flight.trigger != RoundTrigger::Manual;
                 if let Some(work_id) = flight.one_shot {
                     // 一次性工作：结果就是回执（不再单独 ack）。
                     let _ = report_tx.send(ReportRequest::finished(&work_id, outcome));
@@ -613,6 +643,22 @@ where
                     outcome,
                     finished_at,
                 );
+                if is_auto {
+                    last_auto_run = Some(auto_run_record(
+                        flight.trigger,
+                        flight.started_at,
+                        finished_at,
+                        outcome,
+                    ));
+                    let _ = schedule_tx.send(ScheduleReport {
+                        last_auto_run: last_auto_run.clone(),
+                        next_run_at: next_schedule_at(
+                            scheduled,
+                            effective.load(std::sync::atomic::Ordering::SeqCst),
+                            &scheduler,
+                        ),
+                    });
+                }
             }
             Event::Shutdown => {
                 redact::warn("收到退出信号，停止调度");
@@ -663,6 +709,68 @@ where
         stats.started, stats.skipped, stats.succeeded, stats.failed
     ));
     stats
+}
+
+/// 主循环交给轮询任务的一份调度状态上报（只保留最新一份）。
+#[derive(Debug, Clone)]
+struct ScheduleReport {
+    last_auto_run: Option<HarvestAutoRun>,
+    next_run_at: Option<String>,
+}
+
+/// 一次自动轮次的摘要（定时 / 重试；不含手动）。
+fn auto_run_record(
+    trigger: RoundTrigger,
+    started_at: DateTime<Utc>,
+    finished_at: DateTime<Utc>,
+    outcome: RoundOutcome,
+) -> HarvestAutoRun {
+    HarvestAutoRun {
+        started_at: rfc3339(started_at),
+        finished_at: rfc3339(finished_at),
+        status: if outcome.is_success() {
+            "succeeded"
+        } else {
+            "failed"
+        }
+        .to_string(),
+        trigger: trigger.as_str().to_string(),
+        detail: concise_detail(outcome).to_string(),
+    }
+}
+
+/// 下一轮自动采集时间（未调度 / 未授权 / 本地硬关时为 `None`）。
+fn next_schedule_at(scheduled: bool, effective: bool, scheduler: &Scheduler) -> Option<String> {
+    (scheduled && effective).then(|| rfc3339(scheduler.next_wake()))
+}
+
+/// 把最新一份调度状态上报发出去；失败保留下一次，旧网关 404 则本次运行不再上报。
+async fn flush_schedule(
+    gateway: &crate::gateway::GatewayClient,
+    pending: &mut Option<ScheduleReport>,
+    unsupported: &mut bool,
+) {
+    let Some(report) = pending.take() else {
+        return;
+    };
+    if *unsupported {
+        return;
+    }
+    match gateway
+        .report_schedule(report.last_auto_run.clone(), report.next_run_at.clone())
+        .await
+    {
+        Ok(accepted) => {
+            if accepted.status == "unsupported" {
+                *unsupported = true;
+                redact::info("网关不支持调度状态上报（旧版本）：不再上报上次 / 下次自动采集时间");
+            }
+        }
+        Err(err) => {
+            redact::warn(format!("调度状态上报失败（下一拍重试）：{err}"));
+            *pending = Some(report);
+        }
+    }
 }
 
 /// 主循环 → 轮询任务的一条结果上报。
@@ -1109,5 +1217,45 @@ mod tests {
         let overdue = ReportRequest::overdue("w");
         assert_eq!(overdue.status, "failed");
         assert!(overdue.detail.contains("deadline_at"));
+    }
+
+    #[test]
+    fn auto_run_record_maps_trigger_and_outcome() {
+        let started = chrono::DateTime::parse_from_rfc3339("2026-12-15T16:30:05Z")
+            .expect("started")
+            .with_timezone(&Utc);
+        let finished = chrono::DateTime::parse_from_rfc3339("2026-12-15T16:30:36Z")
+            .expect("finished")
+            .with_timezone(&Utc);
+
+        let ok = auto_run_record(
+            RoundTrigger::Scheduled,
+            started,
+            finished,
+            RoundOutcome::Done,
+        );
+        assert_eq!(ok.status, "succeeded");
+        assert_eq!(ok.trigger, "scheduled");
+        assert_eq!(ok.started_at, "2026-12-15T16:30:05.000Z");
+        assert_eq!(ok.finished_at, "2026-12-15T16:30:36.000Z");
+        assert_eq!(ok.detail, "");
+
+        let aborted = auto_run_record(
+            RoundTrigger::Retry,
+            started,
+            finished,
+            RoundOutcome::Aborted,
+        );
+        assert_eq!(aborted.status, "failed");
+        assert_eq!(aborted.trigger, "retry");
+        assert!(aborted.detail.contains("零帧"));
+    }
+
+    #[test]
+    fn next_schedule_at_is_absent_when_not_scheduled_or_not_effective() {
+        let scheduler = Scheduler::new(fast_interval(), Utc::now(), Duration::ZERO);
+        assert!(next_schedule_at(false, true, &scheduler).is_none());
+        assert!(next_schedule_at(true, false, &scheduler).is_none());
+        assert!(next_schedule_at(true, true, &scheduler).is_some());
     }
 }
