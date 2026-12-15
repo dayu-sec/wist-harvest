@@ -3,6 +3,13 @@
 本文件记录 `wist-harvest` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.10.0-alpha] - 2026-12-15
+
+- **腾讯云子网 `NetworkAclId` 兜底补齐**：`DescribeSubnets` 对部分子网（如关联默认 ACL 时）
+  不返回 `NetworkAclId`，现在每个地域额外分页调用 `DescribeNetworkAcls`，用 ACL 的
+  `SubnetSet` 反查「子网 → ACL」补全；子网响应自带的值优先，兜底失败只告警不阻断库存。
+- 同步补充阿里云账号开通文档（RAM 策略与分域错误码）。
+
 ## [0.9.0-alpha] - 2026-11-29
 
 - **账单改为发到数据面**：不再写本地 `manifest.json`/对象目录，与资产共用同一条 TCP 传输，

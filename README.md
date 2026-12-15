@@ -24,7 +24,7 @@ wist-harvest ──DSNAP 快照帧（schema=atlas.in.inventory.v1）──► wa
 | `CLOUD_HOST` | `cvm.DescribeInstances` | `ec2.DescribeInstances` | `ecs.DescribeInstances` | 腾讯云/阿里云每地域 1 道分页；AWS 用 `NextToken` 游标 |
 | `EIP` | `vpc.DescribeAddresses` | `ec2.DescribeAddresses` | `vpc.DescribeEipAddresses` | 腾讯云**每地域 2 道**（`wanip`/`all`）按 `AddressId` 去重；AWS/阿里云 1 道 |
 | `VPC` | `vpc.DescribeVpcs` | `ec2.DescribeVpcs` | `vpc.DescribeVpcs` | 腾讯云 `Limit`/`Offset` 用字符串形式；阿里云 `PageSize` 上限 50 |
-| `SUB_NET` | `vpc.DescribeSubnets` | `ec2.DescribeSubnets` | `vpc.DescribeVSwitches` | 阿里云 `PageSize` 上限 50 |
+| `SUB_NET` | `vpc.DescribeSubnets`（另调 `vpc.DescribeNetworkAcls` 补 `NetworkAclId`） | `ec2.DescribeSubnets` | `vpc.DescribeVSwitches` | 阿里云 `PageSize` 上限 50；腾讯云子网响应未带 `NetworkAclId` 时用 ACL 的 `SubnetSet` 兜底 |
 
 - 状态机 `Planned → Fetching → Spooled → Verified → Published → Done`，
   任一步失败进 `Aborted` 且**数据平面零帧**。

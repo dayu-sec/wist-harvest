@@ -7,7 +7,7 @@
 //! | `CLOUD_HOST` | `cvm.DescribeInstances` | 每地域 1 道 |
 //! | `EIP` | `vpc.DescribeAddresses` | 每地域 2 道（`wanip` / `all`） |
 //! | `VPC` | `vpc.DescribeVpcs` | 每地域 1 道 |
-//! | `SUB_NET` | `vpc.DescribeSubnets` | 每地域 1 道 |
+//! | `SUB_NET` | `vpc.DescribeSubnets` | 每地域 1 道（另调 `DescribeNetworkAcls` 补 `NetworkAclId`） |
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -319,6 +319,44 @@ impl TencentSource {
             projects: &self.projects,
         }
     }
+
+    /// 地域内「子网 → 网络 ACL」关联表。
+    ///
+    /// `DescribeSubnets` 对部分子网不返回 `NetworkAclId`（例如关联默认 ACL 时），
+    /// 用 `DescribeNetworkAcls` 的 `SubnetSet` 反查兜底。
+    /// 失败不阻断库存：告警并返回已拿到的部分（缺的字段保持缺席）。
+    async fn load_network_acl_map(&self, region: &str) -> BTreeMap<String, String> {
+        let ctx = self.map_context(region);
+        let spec = PageSpec {
+            action: network::DESCRIBE_NETWORK_ACLS,
+            set_key: network::NETWORK_ACL_SET_KEY,
+            limit_as_string: false,
+            extra_body: None,
+        };
+        let mut by_subnet = BTreeMap::new();
+        let result = paginate(
+            &self.client,
+            &spec,
+            region,
+            self.page_size,
+            |obj| network::map_network_acl(obj, &ctx),
+            |rows: &[network::NetworkAclBinding]| {
+                for row in rows {
+                    for subnet_id in &row.subnet_ids {
+                        by_subnet.insert(subnet_id.clone(), row.network_acl_id.clone());
+                    }
+                }
+                Ok(())
+            },
+        )
+        .await;
+        if let Err(err) = result {
+            redact::warn(format!(
+                "DescribeNetworkAcls 失败，子网 NetworkAclId 不再兜底（按 DescribeSubnets 原样）: {err}"
+            ));
+        }
+        by_subnet
+    }
 }
 
 /// 只依赖配置的计划生成，供 `dry-run` / `diagnose` 用（不联网）。
@@ -452,6 +490,7 @@ impl Source for TencentSource {
                 .await
             }
             AssetType::SubNet => {
+                let acl_by_subnet = self.load_network_acl_map(&item.region).await;
                 let spec = PageSpec {
                     action: network::DESCRIBE_SUBNETS,
                     set_key: network::SUBNET_SET_KEY,
@@ -463,7 +502,11 @@ impl Source for TencentSource {
                     &spec,
                     &item.region,
                     page_size,
-                    |obj| network::map_subnet(obj, &ctx),
+                    |obj| {
+                        let mut subnet = network::map_subnet(obj, &ctx)?;
+                        network::fill_network_acl_id(&mut subnet, &acl_by_subnet);
+                        Ok(subnet)
+                    },
                     |rows| spool.append_rows(item, rows).map_err(HarvestError::from),
                 )
                 .await

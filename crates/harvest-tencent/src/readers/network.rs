@@ -6,12 +6,18 @@
 //! 没有 VPC ID 就是数据格式问题。
 //!
 //! 可选字段保留三态：缺席不输出、`null` 保留 `null`、`[]` 保留 `[]`。
+//!
+//! `DescribeSubnets` 对部分子网不返回 `NetworkAclId`（例如关联默认 ACL 时），
+//! 因此额外用 `DescribeNetworkAcls` 的 `SubnetSet` 反查「子网 → ACL」兜底。
+
+use std::collections::BTreeMap;
 
 use harvest_core::error::HarvestError;
 use harvest_core::model::{
     COMPAT_ENABLE, COMPAT_NET_WORK, COMPAT_NETWORK_TYPE, COMPAT_RISK_LEVEL, COMPAT_VPC_ROOT_PARENT,
-    Subnet, Vpc,
+    Presence, Subnet, Vpc,
 };
+use serde::Serialize;
 use serde_json::{Map, Value};
 
 use super::{MapContext, required_id};
@@ -35,8 +41,16 @@ pub const DESCRIBE_SUBNETS: ApiAction = ApiAction {
     service: "vpc",
 };
 
+pub const DESCRIBE_NETWORK_ACLS: ApiAction = ApiAction {
+    name: "DescribeNetworkAcls",
+    host: "vpc.tencentcloudapi.com",
+    version: "2017-03-12",
+    service: "vpc",
+};
+
 pub const VPC_SET_KEY: &str = "VpcSet";
 pub const SUBNET_SET_KEY: &str = "SubnetSet";
+pub const NETWORK_ACL_SET_KEY: &str = "NetworkAclSet";
 
 pub fn map_vpc(obj: &Map<String, Value>, ctx: &MapContext<'_>) -> Result<Vpc, HarvestError> {
     let id = required_id(obj, "VpcId", DESCRIBE_VPCS.name, ctx.region)?;
@@ -111,6 +125,53 @@ pub fn map_subnet(obj: &Map<String, Value>, ctx: &MapContext<'_>) -> Result<Subn
         available_ip_address_count: presence_i64(obj, "AvailableIpAddressCount"),
         total_ip_address_count: presence_i64(obj, "TotalIpAddressCount"),
     })
+}
+
+/// 一个网络 ACL 及其关联子网（`DescribeNetworkAcls` 一页里的一项）。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct NetworkAclBinding {
+    pub network_acl_id: String,
+    pub subnet_ids: Vec<String>,
+}
+
+pub fn map_network_acl(
+    obj: &Map<String, Value>,
+    ctx: &MapContext<'_>,
+) -> Result<NetworkAclBinding, HarvestError> {
+    let network_acl_id = required_id(obj, "NetworkAclId", DESCRIBE_NETWORK_ACLS.name, ctx.region)?;
+    let subnet_ids = obj
+        .get("SubnetSet")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let obj = item.as_object()?;
+                    let id = as_str(obj.get("SubnetId"));
+                    (!id.is_empty()).then_some(id)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(NetworkAclBinding {
+        network_acl_id,
+        subnet_ids,
+    })
+}
+
+/// `DescribeSubnets` 没给出有效 `NetworkAclId` 时，用 ACL 关联表兜底。
+/// 已返回非空值的子网保持原值（以子网响应为准）。
+pub fn fill_network_acl_id(subnet: &mut Subnet, by_subnet: &BTreeMap<String, String>) {
+    let has_value = subnet
+        .network_acl_id
+        .value()
+        .is_some_and(|id| !id.trim().is_empty());
+    if has_value {
+        return;
+    }
+    if let Some(network_acl_id) = by_subnet.get(&subnet.source_asset_id) {
+        subnet.network_acl_id = Presence::Present(network_acl_id.clone());
+    }
 }
 
 #[cfg(test)]
@@ -201,5 +262,91 @@ mod tests {
         assert_eq!(subnet.available_ip_address_count, Presence::Present(240));
         assert_eq!(subnet.tags, Presence::Present(vec![]));
         assert_eq!(subnet.risk_level, "MEDIUM");
+    }
+
+    #[test]
+    fn network_acl_binding_extracts_subnet_ids() {
+        let value = json!({
+            "NetworkAclId": "acl-example01",
+            "SubnetSet": [
+                {"SubnetId": "subnet-1"},
+                {"SubnetId": ""},
+                {"SubnetName": "missing-id"},
+                {"SubnetId": "subnet-2"}
+            ]
+        });
+        let binding = map_network_acl(value.as_object().unwrap(), &ctx()).unwrap();
+        assert_eq!(binding.network_acl_id, "acl-example01");
+        assert_eq!(binding.subnet_ids, vec!["subnet-1", "subnet-2"]);
+    }
+
+    #[test]
+    fn network_acl_id_fills_only_when_subnet_response_has_no_value() {
+        let mut present = map_subnet(
+            json!({
+                "SubnetId": "subnet-own",
+                "VpcId": "vpc-1",
+                "NetworkAclId": "acl-own"
+            })
+            .as_object()
+            .unwrap(),
+            &ctx(),
+        )
+        .unwrap();
+        let mut absent = map_subnet(
+            json!({"SubnetId": "subnet-missing", "VpcId": "vpc-1"})
+                .as_object()
+                .unwrap(),
+            &ctx(),
+        )
+        .unwrap();
+        let mut null = map_subnet(
+            json!({"SubnetId": "subnet-null", "VpcId": "vpc-1", "NetworkAclId": null})
+                .as_object()
+                .unwrap(),
+            &ctx(),
+        )
+        .unwrap();
+        let mut empty = map_subnet(
+            json!({"SubnetId": "subnet-empty", "VpcId": "vpc-1", "NetworkAclId": ""})
+                .as_object()
+                .unwrap(),
+            &ctx(),
+        )
+        .unwrap();
+        let mut unknown = map_subnet(
+            json!({"SubnetId": "subnet-unknown", "VpcId": "vpc-1"})
+                .as_object()
+                .unwrap(),
+            &ctx(),
+        )
+        .unwrap();
+
+        let by_subnet = BTreeMap::from([
+            ("subnet-own".to_string(), "acl-map".to_string()),
+            ("subnet-missing".to_string(), "acl-fallback".to_string()),
+            ("subnet-null".to_string(), "acl-fallback".to_string()),
+            ("subnet-empty".to_string(), "acl-fallback".to_string()),
+        ]);
+        fill_network_acl_id(&mut present, &by_subnet);
+        fill_network_acl_id(&mut absent, &by_subnet);
+        fill_network_acl_id(&mut null, &by_subnet);
+        fill_network_acl_id(&mut empty, &by_subnet);
+        fill_network_acl_id(&mut unknown, &by_subnet);
+
+        assert_eq!(present.network_acl_id, Presence::Present("acl-own".into()));
+        assert_eq!(
+            absent.network_acl_id,
+            Presence::Present("acl-fallback".into())
+        );
+        assert_eq!(
+            null.network_acl_id,
+            Presence::Present("acl-fallback".into())
+        );
+        assert_eq!(
+            empty.network_acl_id,
+            Presence::Present("acl-fallback".into())
+        );
+        assert!(unknown.network_acl_id.is_absent());
     }
 }

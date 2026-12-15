@@ -217,7 +217,7 @@ fn inventory_handler(action: &str, body: &Value) -> Value {
             "RequestId": "req-vpcs"
         }),
         "DescribeSubnets" => json!({
-            "TotalCount": 1,
+            "TotalCount": 2,
             "SubnetSet": [{
                 "SubnetId": "subnet-1",
                 "SubnetName": "zone-6",
@@ -229,8 +229,32 @@ fn inventory_handler(action: &str, body: &Value) -> Value {
                 "NetworkAclId": "acl-1",
                 "AvailableIpAddressCount": 240,
                 "TotalIpAddressCount": 256
+            }, {
+                // 模拟关联默认 ACL：DescribeSubnets 不回 NetworkAclId。
+                "SubnetId": "subnet-2",
+                "SubnetName": "zone-7",
+                "VpcId": "vpc-1",
+                "CidrBlock": "10.0.2.0/24",
+                "Zone": "ap-guangzhou-7",
+                "TagSet": [],
+                "RouteTableId": "rtb-1",
+                "AvailableIpAddressCount": 240,
+                "TotalIpAddressCount": 256
             }],
             "RequestId": "req-subnets"
+        }),
+        "DescribeNetworkAcls" => json!({
+            "TotalCount": 1,
+            "NetworkAclSet": [{
+                "NetworkAclId": "acl-fallback",
+                // 故意也包含 subnet-1：验证已由 DescribeSubnets 返回的值优先。
+                "SubnetSet": [{
+                    "SubnetId": "subnet-1"
+                }, {
+                    "SubnetId": "subnet-2"
+                }]
+            }],
+            "RequestId": "req-acls"
         }),
         "DescribeProjects" => json!({
             "TotalCount": 0,
@@ -455,9 +479,19 @@ async fn inventory_group_end_to_end() {
     assert_eq!(vpcs[0]["network_type"], json!(""));
 
     let subnets = payload["assets"]["SUB_NET"].as_array().unwrap();
-    assert_eq!(subnets.len(), 1);
+    assert_eq!(subnets.len(), 2);
     assert_eq!(subnets[0]["parent_source_asset_id"], json!("vpc-1"));
     assert_eq!(subnets[0]["asset_type"], json!("SUB_NET"));
+    assert_eq!(subnets[0]["network_acl_id"], json!("acl-1"));
+    let subnet2 = subnets
+        .iter()
+        .find(|s| s["source_asset_id"] == "subnet-2")
+        .unwrap();
+    assert_eq!(
+        subnet2["network_acl_id"],
+        json!("acl-fallback"),
+        "DescribeSubnets 没返回 ACL 时用 DescribeNetworkAcls 兜底"
+    );
 
     // 四个类型都进 stats，且 CLOUD_HOST 带地域分布。
     assert_eq!(payload["stats"]["CLOUD_HOST"]["total"], json!(3));
@@ -483,6 +517,12 @@ async fn inventory_group_end_to_end() {
         .find(|r| r.action == "DescribeSubnets")
         .unwrap();
     assert_eq!(subnet_request.body["Limit"], json!("100"));
+    let acl_request = requests
+        .iter()
+        .find(|r| r.action == "DescribeNetworkAcls")
+        .expect("子网采集必须调用 DescribeNetworkAcls 兜底");
+    assert_eq!(acl_request.body["Limit"], json!(100));
+    assert_eq!(acl_request.body["Offset"], json!(0));
 
     // 云主机 / EIP 的 Limit 是整数。
     let cvm_request = requests
@@ -702,4 +742,148 @@ async fn account_lookup_failure_still_publishes_but_without_an_account_key() {
         payload["coverage"].get("account").is_none(),
         "取不到账号就不输出这个键，宁可不退役",
     );
+}
+
+#[tokio::test]
+async fn network_acl_lookup_failure_does_not_block_inventory() {
+    // ACL 只是子网的附属属性：兜底查询失败时告警并照常发布，
+    // DescribeSubnets 自己返回的值不受影响。
+    let dir = tempfile::tempdir().unwrap();
+    let handler: Handler = Arc::new(|action: &str, body: &Value| {
+        if action == "DescribeNetworkAcls" {
+            return json!({
+                "Error": {
+                    "Code": "AuthFailure.SecretIdNotFound",
+                    "Message": "denied"
+                },
+                "RequestId": "req-acl-denied"
+            });
+        }
+        inventory_handler(action, body)
+    });
+    let mock = MockApi::spawn(handler).await;
+    let svc = service_config(&dir.path().join("spool"), &dir.path().join("state"));
+    let cfg = source_config(dir.path(), &mock.base);
+    let source = TencentSource::init(cfg, &svc).await.expect("初始化");
+    let scope = source.scope();
+    let sink = RecordingSink::default();
+
+    let outcome = run_once(&svc, &scope, &source, &sink, &RunOptions::default()).await;
+    assert_eq!(
+        outcome.state,
+        RunState::Done,
+        "ACL 兜底失败不能阻断库存: {:?}",
+        outcome.report.errors
+    );
+
+    let frames = sink.frames.lock().unwrap();
+    let payload = body_of(&frames[0]);
+    let subnets = payload["assets"]["SUB_NET"].as_array().unwrap();
+    let subnet1 = subnets
+        .iter()
+        .find(|s| s["source_asset_id"] == "subnet-1")
+        .unwrap();
+    assert_eq!(subnet1["network_acl_id"], json!("acl-1"));
+    let subnet2 = subnets
+        .iter()
+        .find(|s| s["source_asset_id"] == "subnet-2")
+        .unwrap();
+    assert!(
+        subnet2.as_object().unwrap().get("network_acl_id").is_none(),
+        "兜底失败且子网响应没给值时保持缺席，不能编一个空串"
+    );
+}
+
+#[tokio::test]
+async fn network_acl_pages_are_merged_into_the_subnet_acl_map() {
+    // 云上 ACL 超过一页时，每页的 SubnetSet 都要合并进兜底映射，
+    // 不能只拿第一页。
+    let dir = tempfile::tempdir().unwrap();
+    let handler: Handler = Arc::new(|action: &str, body: &Value| match action {
+        "DescribeSubnets" => json!({
+            "TotalCount": 3,
+            "SubnetSet": [
+                {
+                    "SubnetId": "subnet-1",
+                    "VpcId": "vpc-1",
+                    "CidrBlock": "10.0.1.0/24",
+                    "NetworkAclId": "acl-own"
+                },
+                {
+                    "SubnetId": "subnet-2",
+                    "VpcId": "vpc-1",
+                    "CidrBlock": "10.0.2.0/24"
+                },
+                {
+                    "SubnetId": "subnet-3",
+                    "VpcId": "vpc-1",
+                    "CidrBlock": "10.0.3.0/24"
+                }
+            ],
+            "RequestId": "req-subnets-paged"
+        }),
+        "DescribeNetworkAcls" => {
+            let offset = body["Offset"].as_u64().unwrap_or(0);
+            if offset == 0 {
+                json!({
+                    "TotalCount": 2,
+                    "NetworkAclSet": [{
+                        "NetworkAclId": "acl-page-1",
+                        "SubnetSet": [{"SubnetId": "subnet-2"}]
+                    }],
+                    "RequestId": "req-acl-p1"
+                })
+            } else {
+                json!({
+                    "TotalCount": 2,
+                    "NetworkAclSet": [{
+                        "NetworkAclId": "acl-page-2",
+                        "SubnetSet": [{"SubnetId": "subnet-3"}]
+                    }],
+                    "RequestId": "req-acl-p2"
+                })
+            }
+        }
+        other => inventory_handler(other, body),
+    });
+    let mock = MockApi::spawn(handler).await;
+    let svc = service_config(&dir.path().join("spool"), &dir.path().join("state"));
+    let cfg = source_config(dir.path(), &mock.base);
+    let source = TencentSource::init(cfg, &svc).await.expect("初始化");
+    let scope = source.scope();
+    let sink = RecordingSink::default();
+
+    let outcome = run_once(&svc, &scope, &source, &sink, &RunOptions::default()).await;
+    assert_eq!(
+        outcome.state,
+        RunState::Done,
+        "ACL 多页应正常合并: {:?}",
+        outcome.report.errors
+    );
+
+    let frames = sink.frames.lock().unwrap();
+    let payload = body_of(&frames[0]);
+    let subnets = payload["assets"]["SUB_NET"].as_array().unwrap();
+    let acl_of = |id: &str| {
+        subnets
+            .iter()
+            .find(|s| s["source_asset_id"] == id)
+            .and_then(|s| s.get("network_acl_id"))
+            .cloned()
+    };
+    assert_eq!(
+        acl_of("subnet-1"),
+        Some(json!("acl-own")),
+        "子网响应自带的 ACL 优先"
+    );
+    assert_eq!(acl_of("subnet-2"), Some(json!("acl-page-1")));
+    assert_eq!(acl_of("subnet-3"), Some(json!("acl-page-2")));
+
+    let offsets: Vec<u64> = mock
+        .requests()
+        .iter()
+        .filter(|r| r.action == "DescribeNetworkAcls")
+        .map(|r| r.body["Offset"].as_u64().unwrap())
+        .collect();
+    assert_eq!(offsets, vec![0, 1], "第二页要按实际返回条数推进 Offset");
 }
