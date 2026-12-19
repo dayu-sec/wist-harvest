@@ -25,7 +25,7 @@ use harvest_core::spool::{Manifest, Spool};
 use serde_json::json;
 
 use crate::client::{ApiAction, ClientOptions, RetrySpec, TencentClient};
-use crate::readers::{MapContext, PageSpec, billing, cvm, eip, network, paginate};
+use crate::readers::{MapContext, PageSpec, billing, cvm, eip, first_tier, network, paginate};
 use crate::value::{as_i64, as_str};
 
 pub const DESCRIBE_REGIONS: ApiAction = ApiAction {
@@ -317,6 +317,11 @@ impl TencentSource {
                 .map(|r| r.name.as_str())
                 .unwrap_or(""),
             projects: &self.projects,
+            account_id: self
+                .account
+                .as_deref()
+                .and_then(|account| account.split_once(':').map(|(_, id)| id))
+                .unwrap_or(""),
         }
     }
 
@@ -357,6 +362,95 @@ impl TencentSource {
         }
         by_subnet
     }
+
+    /// CCN：账号级全局资源；先分页列 CCN，再逐个分页拉关联实例并嵌套到行内。
+    async fn fetch_cloud_networks(
+        &self,
+        item: &WorkItem,
+        spool: &mut Spool,
+    ) -> Result<FetchStat, HarvestError> {
+        let ctx = self.map_context(&item.region);
+        let ccn_spec = PageSpec {
+            action: first_tier::DESCRIBE_CCNS,
+            set_key: first_tier::CCN_SET_KEY,
+            limit_as_string: false,
+            extra_body: None,
+        };
+        let mut raw_ccns: Vec<serde_json::Value> = Vec::new();
+        let ccn_stat = paginate(
+            &self.client,
+            &ccn_spec,
+            &item.region,
+            self.page_size,
+            |obj| Ok(serde_json::Value::Object(obj.clone())),
+            |rows: &[serde_json::Value]| {
+                raw_ccns.extend_from_slice(rows);
+                Ok(())
+            },
+        )
+        .await?;
+
+        let mut rows = Vec::with_capacity(raw_ccns.len());
+        let mut pages = ccn_stat.pages;
+        let mut retries = ccn_stat.retries;
+        let mut duration_ms = ccn_stat.duration_ms;
+        let mut request_ids = ccn_stat.request_ids;
+        for raw in &raw_ccns {
+            let obj = raw.as_object().ok_or_else(|| {
+                HarvestError::data_format("DescribeCcns 的数组元素不是对象")
+                    .with_action(first_tier::DESCRIBE_CCNS.name)
+                    .with_region(&item.region)
+            })?;
+            let ccn_id = as_str(obj.get("CcnId"));
+            let mut raw_attachments: Vec<serde_json::Value> = Vec::new();
+            let att_spec = PageSpec {
+                action: first_tier::DESCRIBE_CCN_ATTACHED_INSTANCES,
+                set_key: first_tier::CCN_ATTACHED_INSTANCE_SET_KEY,
+                limit_as_string: false,
+                extra_body: Some(json!({ "CcnId": ccn_id })),
+            };
+            let att_stat = paginate(
+                &self.client,
+                &att_spec,
+                &item.region,
+                self.page_size,
+                |obj| Ok(serde_json::Value::Object(obj.clone())),
+                |rows: &[serde_json::Value]| {
+                    raw_attachments.extend_from_slice(rows);
+                    Ok(())
+                },
+            )
+            .await?;
+            pages += att_stat.pages;
+            retries += att_stat.retries;
+            duration_ms += att_stat.duration_ms;
+            request_ids.extend(att_stat.request_ids);
+
+            let mut attachments = Vec::with_capacity(raw_attachments.len());
+            for raw_attachment in &raw_attachments {
+                let attachment_obj = raw_attachment.as_object().ok_or_else(|| {
+                    HarvestError::data_format("DescribeCcnAttachedInstances 的数组元素不是对象")
+                        .with_action(first_tier::DESCRIBE_CCN_ATTACHED_INSTANCES.name)
+                        .with_region(&item.region)
+                })?;
+                attachments.push(first_tier::map_ccn_attachment(attachment_obj, &ccn_id)?);
+            }
+            rows.push(first_tier::map_cloud_network(obj, &ctx, attachments)?);
+        }
+        let rows_count = rows.len() as u64;
+        if !rows.is_empty() {
+            spool.append_rows(item, &rows).map_err(HarvestError::from)?;
+        }
+        Ok(FetchStat {
+            rows: rows_count,
+            pages,
+            completeness: Some(harvest_core::source::Completeness::Exhausted),
+            expected_rows: None,
+            retries,
+            request_ids,
+            duration_ms,
+        })
+    }
 }
 
 /// 只依赖配置的计划生成，供 `dry-run` / `diagnose` 用（不联网）。
@@ -396,6 +490,49 @@ pub fn plan_items(cfg: &SourceConfig, regions: &[String]) -> Vec<WorkItem> {
                 LANE_DEFAULT,
             ));
         }
+        if cfg.assets.network_interface {
+            items.push(WorkItem::new(
+                AssetType::NetworkInterface,
+                region.clone(),
+                LANE_DEFAULT,
+            ));
+        }
+        if cfg.assets.vpc_peering {
+            items.push(WorkItem::new(
+                AssetType::VpcPeering,
+                region.clone(),
+                LANE_DEFAULT,
+            ));
+        }
+        if cfg.assets.security_group {
+            items.push(WorkItem::new(
+                AssetType::SecurityGroup,
+                region.clone(),
+                LANE_DEFAULT,
+            ));
+        }
+        if cfg.assets.nat_gateway {
+            items.push(WorkItem::new(
+                AssetType::NatGateway,
+                region.clone(),
+                LANE_DEFAULT,
+            ));
+        }
+        if cfg.assets.network_acl {
+            items.push(WorkItem::new(
+                AssetType::NetworkAcl,
+                region.clone(),
+                LANE_DEFAULT,
+            ));
+        }
+    }
+    // `CLOUD_NETWORK` 是账号级/全局资源：每轮只生成 1 条工作项，不按地域循环。
+    if cfg.assets.cloud_network {
+        items.push(WorkItem::new(
+            AssetType::CloudNetwork,
+            harvest_core::assemble::GLOBAL_REGION,
+            LANE_DEFAULT,
+        ));
     }
     items
 }
@@ -511,11 +648,100 @@ impl Source for TencentSource {
                 )
                 .await
             }
+            AssetType::NetworkInterface => {
+                let spec = PageSpec {
+                    action: first_tier::DESCRIBE_NETWORK_INTERFACES,
+                    set_key: first_tier::NETWORK_INTERFACE_SET_KEY,
+                    limit_as_string: false,
+                    extra_body: None,
+                };
+                paginate(
+                    &self.client,
+                    &spec,
+                    &item.region,
+                    page_size,
+                    |obj| first_tier::map_network_interface(obj, &ctx),
+                    |rows| spool.append_rows(item, rows).map_err(HarvestError::from),
+                )
+                .await
+            }
+            AssetType::VpcPeering => {
+                let spec = PageSpec {
+                    action: first_tier::DESCRIBE_VPC_PEERING_CONNECTIONS,
+                    set_key: first_tier::PEERING_CONNECTION_SET_KEY,
+                    limit_as_string: false,
+                    extra_body: None,
+                };
+                paginate(
+                    &self.client,
+                    &spec,
+                    &item.region,
+                    page_size,
+                    |obj| first_tier::map_vpc_peering(obj, &ctx),
+                    |rows| spool.append_rows(item, rows).map_err(HarvestError::from),
+                )
+                .await
+            }
+            AssetType::SecurityGroup => {
+                let spec = PageSpec {
+                    action: first_tier::DESCRIBE_SECURITY_GROUPS,
+                    set_key: first_tier::SECURITY_GROUP_SET_KEY,
+                    limit_as_string: false,
+                    extra_body: None,
+                };
+                paginate(
+                    &self.client,
+                    &spec,
+                    &item.region,
+                    page_size,
+                    |obj| first_tier::map_security_group(obj, &ctx),
+                    |rows| spool.append_rows(item, rows).map_err(HarvestError::from),
+                )
+                .await
+            }
+            AssetType::NatGateway => {
+                let spec = PageSpec {
+                    action: first_tier::DESCRIBE_NAT_GATEWAYS,
+                    set_key: first_tier::NAT_GATEWAY_SET_KEY,
+                    limit_as_string: false,
+                    extra_body: None,
+                };
+                paginate(
+                    &self.client,
+                    &spec,
+                    &item.region,
+                    page_size,
+                    |obj| first_tier::map_nat_gateway(obj, &ctx),
+                    |rows| spool.append_rows(item, rows).map_err(HarvestError::from),
+                )
+                .await
+            }
+            AssetType::NetworkAcl => {
+                let spec = PageSpec {
+                    action: network::DESCRIBE_NETWORK_ACLS,
+                    set_key: network::NETWORK_ACL_SET_KEY,
+                    limit_as_string: false,
+                    extra_body: None,
+                };
+                paginate(
+                    &self.client,
+                    &spec,
+                    &item.region,
+                    page_size,
+                    |obj| first_tier::map_network_acl(obj, &ctx),
+                    |rows| spool.append_rows(item, rows).map_err(HarvestError::from),
+                )
+                .await
+            }
+            AssetType::CloudNetwork => self.fetch_cloud_networks(item, spool).await,
         }
     }
 
-    fn verify(&self, manifest: &Manifest) -> Result<(), HarvestError> {
-        harvest_core::integrity::verify_manifest(manifest, &self.allow_empty).map(|_| ())
+    fn verify(
+        &self,
+        manifest: &Manifest,
+    ) -> Result<BTreeMap<AssetType, harvest_core::integrity::TypeVerification>, HarvestError> {
+        harvest_core::integrity::verify_manifest_types(manifest, &self.allow_empty)
     }
 
     /// 只有 `regions = "auto"`（`DescribeRegions` 拿账号可见地域全集）**且四类资产全采**
@@ -528,16 +754,16 @@ impl Source for TencentSource {
     /// 少一类就变成子集。这条收敛在 `run::fill_and_publish` 里也会按实际计划再做一次，
     /// 这里写清楚是为了让 `Source` 自己也不撒谎。
     fn coverage(&self) -> Coverage {
-        let all_types = self.cfg.enabled_types().len() == AssetType::ALL.len();
         Coverage {
-            scope: if self.regions_auto && all_types {
+            scope: if self.regions_auto && self.account.is_some() {
                 CoverageScope::Account
             } else {
                 CoverageScope::Partial
             },
-            // 由运行器在 verify 通过后置真；这里不做判断。
+            // 由运行器按类型级校验结果填写；这里不做判断。
             complete: false,
             account: self.account.clone(),
+            type_states: None,
         }
     }
 }
@@ -592,13 +818,25 @@ secret_key = { env = "SEC_TENCENT_SECRET_KEY" }
             &cfg(),
             &["ap-guangzhou".to_string(), "ap-shanghai".to_string()],
         );
-        assert_eq!(items.len(), 2 * 5, "每地域：主机1 + EIP2 + VPC1 + 子网1");
+        assert_eq!(
+            items.len(),
+            2 * 10 + 1,
+            "每地域 10 条（EIP 两道）+ 全局 1 条 CLOUD_NETWORK"
+        );
         let eip_lanes: Vec<&str> = items
             .iter()
             .filter(|i| i.asset_type == AssetType::Eip)
             .map(|i| i.lane.as_str())
             .collect();
         assert_eq!(eip_lanes, vec!["wanip", "all", "wanip", "all"]);
+        assert_eq!(
+            items
+                .iter()
+                .filter(|i| i.asset_type == AssetType::CloudNetwork)
+                .count(),
+            1,
+            "全局资源每轮只采一次"
+        );
     }
 
     #[test]
@@ -607,6 +845,6 @@ secret_key = { env = "SEC_TENCENT_SECRET_KEY" }
         cfg.assets.eip = false;
         cfg.assets.subnet = false;
         let items = plan_items(&cfg, &["ap-guangzhou".to_string()]);
-        assert_eq!(items.len(), 2);
+        assert_eq!(items.len(), 8, "10 条 - EIP2 - 子网1 + 全局1");
     }
 }

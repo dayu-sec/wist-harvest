@@ -325,6 +325,24 @@ fn spec_from_source(source: &SourceConfig, at: &str, jitter_seconds: u32) -> Val
     if source.assets.eip {
         assets.push("eip");
     }
+    if source.assets.network_interface {
+        assets.push("network_interface");
+    }
+    if source.assets.vpc_peering {
+        assets.push("vpc_peering");
+    }
+    if source.assets.cloud_network {
+        assets.push("cloud_network");
+    }
+    if source.assets.security_group {
+        assets.push("security_group");
+    }
+    if source.assets.nat_gateway {
+        assets.push("nat_gateway");
+    }
+    if source.assets.network_acl {
+        assets.push("network_acl");
+    }
     let regions = match &source.regions {
         RegionsSpec::Auto(_) => json!("auto"),
         RegionsSpec::Explicit(list) => json!(list),
@@ -376,7 +394,18 @@ secret_key = { env = "SEC_TENCENT_SECRET_KEY" }
         assert_eq!(spec["vendor"], "TENCENT_CLOUD");
         assert_eq!(
             spec["assets"],
-            serde_json::json!(["cloud_host", "vpc", "subnet", "eip"])
+            serde_json::json!([
+                "cloud_host",
+                "vpc",
+                "subnet",
+                "eip",
+                "network_interface",
+                "vpc_peering",
+                "cloud_network",
+                "security_group",
+                "nat_gateway",
+                "network_acl"
+            ])
         );
         assert_eq!(spec["regions"], "auto");
         assert_eq!(
@@ -399,7 +428,19 @@ secret_key = { env = "SEC_TENCENT_SECRET_KEY" }
             spec["regions"],
             serde_json::json!(["ap-guangzhou", "ap-shanghai"])
         );
-        assert_eq!(spec["assets"], serde_json::json!(["cloud_host", "subnet"]));
+        assert_eq!(
+            spec["assets"],
+            serde_json::json!([
+                "cloud_host",
+                "subnet",
+                "network_interface",
+                "vpc_peering",
+                "cloud_network",
+                "security_group",
+                "nat_gateway",
+                "network_acl"
+            ])
+        );
     }
 
     /// 一个都不采也是合法 spec（网关会告警，但不下发非法值）。
@@ -407,7 +448,7 @@ secret_key = { env = "SEC_TENCENT_SECRET_KEY" }
     fn all_assets_disabled_yields_an_empty_list() {
         let spec = spec_from_source(
             &source_with(
-                "[assets]\ncloud_host = false\nvpc = false\nsubnet = false\neip = false\n",
+                "[assets]\ncloud_host = false\nvpc = false\nsubnet = false\neip = false\nnetwork_interface = false\nvpc_peering = false\ncloud_network = false\nsecurity_group = false\nnat_gateway = false\nnetwork_acl = false\n",
             ),
             "00:30",
             300,

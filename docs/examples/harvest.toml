@@ -23,6 +23,9 @@ allow_empty = false
 # 可续跑 spool 的最大年龄（毫秒）。默认 24h；0 = 不限制。
 # 超龄/计划变更的旧 spool 会被标成 Abandoned（保留供诊断）并开新 snap_id。
 max_resume_age_ms = 86400000
+# 单账号主机数上限（第一梯队规模护栏）。默认 1000，0 视为配置错误。
+# 超限账号立即以 Unsupported 中止（Aborted、零帧），抓取期和续跑 spool 都会检查。
+max_hosts = 1000
 
 [retry]
 # 限流 / 5xx / 网络可重试；鉴权 / 参数 / 响应超限不重试。

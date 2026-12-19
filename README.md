@@ -17,7 +17,7 @@ wist-harvest ──DSNAP 快照帧（schema=atlas.in.inventory.v1）──► wa
 
 ## 范围
 
-- 采集组 `inventory`，四个类型；目前三家云：**腾讯云**、**AWS**、**阿里云**。
+- 采集组 `inventory`，十类资产；腾讯云与阿里云支持全部十类，AWS 目前仅支持前四类。
 
 | 类型 | 腾讯云 | AWS | 阿里云 | 备注 |
 | --- | --- | --- | --- | --- |
@@ -25,11 +25,31 @@ wist-harvest ──DSNAP 快照帧（schema=atlas.in.inventory.v1）──► wa
 | `EIP` | `vpc.DescribeAddresses` | `ec2.DescribeAddresses` | `vpc.DescribeEipAddresses` | 腾讯云**每地域 2 道**（`wanip`/`all`）按 `AddressId` 去重；AWS/阿里云 1 道 |
 | `VPC` | `vpc.DescribeVpcs` | `ec2.DescribeVpcs` | `vpc.DescribeVpcs` | 腾讯云 `Limit`/`Offset` 用字符串形式；阿里云 `PageSize` 上限 50 |
 | `SUB_NET` | `vpc.DescribeSubnets`（另调 `vpc.DescribeNetworkAcls` 补 `NetworkAclId`） | `ec2.DescribeSubnets` | `vpc.DescribeVSwitches` | 阿里云 `PageSize` 上限 50；腾讯云子网响应未带 `NetworkAclId` 时用 ACL 的 `SubnetSet` 兜底 |
+| `NETWORK_INTERFACE` | `vpc.DescribeNetworkInterfaces` | — | `vpc.DescribeNetworkInterfaces` | 阿里云 `PageSize` 上限 100 |
+| `VPC_PEERING` | `vpc.DescribeVpcPeeringConnections` | — | `vpc.DescribeVpcPeerConnections` | 阿里云 `PageSize` 上限 50 |
+| `CLOUD_NETWORK` | `vpc.DescribeCcns` + `vpc.DescribeCcnAttachedInstances` | — | `cbn.DescribeCens` + `cbn.DescribeCenAttachedChildInstances` | 账号级全局资源（`region = "global"`），每轮只采一次；关联实例嵌套到行内 |
+| `SECURITY_GROUP` | `vpc.DescribeSecurityGroups` | — | `ecs.DescribeSecurityGroups` | 仅对象与绑定；规则明细后置（`rules_state = not_collected`，`ingress`/`egress`） |
+| `NAT_GATEWAY` | `vpc.DescribeNatGateways` | — | `vpc.DescribeNatGateways` | 阿里云 `PageSize` 上限 50；规则明细后置（`snat`/`dnat`） |
+| `NETWORK_ACL` | `vpc.DescribeNetworkAcls` | — | `vpc.DescribeNetworkAcls` | 仅对象与子网关联；规则明细后置（`ingress`/`egress`） |
 
-- 状态机 `Planned → Fetching → Spooled → Verified → Published → Done`，
-  任一步失败进 `Aborted` 且**数据平面零帧**。
+- 配置 `[assets]`：上述十类各有一个开关（`cloud_host` / `eip` / `vpc` / `subnet` /
+  `network_interface` / `vpc_peering` / `cloud_network` / `security_group` / `nat_gateway` /
+  `network_acl`），默认全部 `true`；AWS 只识别前四个，新开关不影响 AWS。
+  关闭某类时不计划该类型，快照中 `coverage.type_states[<TYPE>].state = "skipped"`、
+  `coverage.complete = false`；其余 `complete` 类型仍可正常退役（旧版 atlas 因
+  `complete=false` 自动停止全部退役，安全降级）。
+- 全局 `CLOUD_NETWORK`：CCN/CEN 是账号级资源，计划项固定为 `region = "global"`，
+  每轮只执行一次；每个 CCN/CEN 再分页拉取关联实例并嵌套到行内，按 `identity_key`
+  排序去重，保证输出确定性。
+- 规模护栏 `[service].max_hosts`（默认 **1000**，`0` 为配置错误）：单账号主机数超过上限
+  立即以 `Unsupported` 中止整轮（`Aborted`、零帧），抓取期和续跑 spool 都会检查；
+  报告含实际主机数与账号键。
+- 状态机 `Planned → Fetching → Spooled → Verified → Published → Done`。
+  单个工作项失败不再中止整轮：失败登记进 manifest，继续抓其余工作项，按类型聚合为
+  `type_states`（`complete` / `partial` / `failed` / `skipped`）；只有**所有计划类型都
+  `failed`/`skipped`** 时才进 `Aborted` 且**数据平面零帧**。
 - 凭据只从 `${SEC_*}` 或 0600 文件读，任何日志/报告/错误都过统一的脱敏器。
-- 不做：安全组/路由/CLB、任何 git 操作。
+- 不做：规则明细（安全组/ACL/NAT 规则、路由表与路由条目）、CLB/LB、任何 git 操作。
 
 ## 多云：什么东西放在哪一层
 
@@ -140,14 +160,15 @@ wist-harvest/
 ├── Cargo.toml                  # workspace（版本 marker 在 [workspace.package]）
 ├── docs/examples/              # harvest.toml + 腾讯云/AWS/阿里云的 sources.d 样例
 ├── docs/aliyun-account.md      # 阿里云 RAM 只读账号、最小权限与排障
+├── docs/tencent-account.md     # 腾讯云 CAM 只读子账号、最小权限与排障
 ├── docker/                     # 运行镜像（build context 按架构提供预编译二进制）
 ├── .github/workflows/          # CI：build-and-test.yml + release.yml
 └── crates/
     ├── harvest-core/           # 与厂商无关：config/scope/page/spool/manifest/完整性/
     │                           #   租约/限速/脱敏/状态机/调度/编排
-    ├── harvest-tencent/        # TC3-HMAC-SHA256 签名 + 四个 reader + 字段归一
+    ├── harvest-tencent/        # TC3-HMAC-SHA256 签名 + 十类 reader + 字段归一
     ├── harvest-aws/            # SigV4 签名 + ec2 reader（XML / NextToken）+ STS 身份
-    ├── harvest-aliyun/         # RPC HMAC-SHA256 签名 + ecs/vpc reader + STS 身份
+    ├── harvest-aliyun/         # RPC HMAC-SHA256 签名 + ecs/vpc/cbn reader + STS 身份
     ├── harvest-warp/           # 数据平面 sink：TLS + 长度前缀帧
     └── harvest-app/            # lib（once/run/dry-run/diagnose）+ bin `wist-harvest`
 ```
@@ -258,6 +279,7 @@ access_key_secret = { env = "SEC_ALIYUN_ACCESS_KEY_SECRET" }
 
 阿里云 RAM 只读账号怎么建、需要哪几个 action、以及 `Forbidden.RAM` / 换 `source_code`
 后重新接入的排障步骤，见 [`docs/aliyun-account.md`](docs/aliyun-account.md)。
+腾讯云 CAM 只读子账号的最小权限与排障见 [`docs/tencent-account.md`](docs/tencent-account.md)。
 
 AWS 的专属参数放在 `[vendor_options]`（core 不解析，由 `harvest-aws` 强类型校验）：
 
@@ -334,13 +356,18 @@ spool/state 目录可写、数据平面端点可解析、是否有可续跑 spoo
 ## 运行不变量（都有测试）
 
 1. **不完整不发**：`Aborted` → 零帧。发送只在 `Verified` 之后发生，
-   `run::fill_and_publish` 是唯一调用点。
+   `run::fill_and_publish` 是唯一调用点。单个工作项失败属于类型级 partial，不进
+   `Aborted`；只有所有计划类型都 `failed`/`skipped`（没有任何可发布类型）才 `Aborted`。
 2. **空 ≠ 失败**：某类型 0 行时，除"范围完整 + 云端确实为空 + `service.allow_empty`
-   放行该类型"三者同时成立外，一律 `Aborted`。`allow_empty` 可以写 `true`/`false`，
-   也可以写 `["EIP"]` 这样的类型列表——别为了养一个空类型把其余三类的保护一起关掉。
-3. **少一类就不声称账号级全集**：`coverage.scope = account` 需要「账号可见地域全集」
-   **且四类资产全采**。关掉任一 `assets.<type>` 时自动降为 `partial`（下游只 upsert、
-   不判死），否则空数组会被当成"这类资产都没了"的退役证据。
+   放行该类型"三者同时成立外，该类型记为 `failed`（`error_class = integrity`），
+   不拖垮其他类型。`allow_empty` 可以写 `true`/`false`，也可以写 `["EIP"]` 这样的
+   类型列表——别为了养一个空类型把其余类型的保护一起关掉。
+3. **类型级覆盖，账号级作用域**：`coverage.scope = account` 只表达「账号可见地域全集」，
+   不再因为关掉某个 `assets.<type>` 而降级；类型是否完整由 `coverage.type_states` 逐类型
+   声明（关闭/未计划为 `skipped`，任一类非 `complete` 时 `coverage.complete = false`）。
+   下游按 `type_states[resource_type].state == complete` 逐类型决定能否退役，
+   所以关掉一类不会阻止其余 `complete` 类型退役，也不会把空数组当成"这类资产都没了"
+   的证据。
 4. **重放幂等**：同一 spool 重发同一 `snap_id`，帧体逐字节一致
    （`collected_at` 固定记录在 manifest 里，不是每次取当前时间）。
 5. **续跑**：manifest 记录每个工作项的 `completed`，重启后只重抓失败项；
@@ -365,6 +392,12 @@ spool/state 目录可写、数据平面端点可解析、是否有可续跑 spoo
   items/EIP/ap-guangzhou.all.ndjson               # 不带过滤
   items/VPC/ap-guangzhou.default.ndjson
   items/SUB_NET/ap-guangzhou.default.ndjson
+  items/NETWORK_INTERFACE/ap-guangzhou.default.ndjson
+  items/VPC_PEERING/ap-guangzhou.default.ndjson
+  items/CLOUD_NETWORK/global.default.ndjson       # 账号级全局，每轮只采一次
+  items/SECURITY_GROUP/ap-guangzhou.default.ndjson
+  items/NAT_GATEWAY/ap-guangzhou.default.ndjson
+  items/NETWORK_ACL/ap-guangzhou.default.ndjson
 ```
 
 运行报告落 `<state_dir>/runs/<snap_id>.json`，租约锁在 `<state_dir>/lease/`。
@@ -414,7 +447,7 @@ spool/state 目录可写、数据平面端点可解析、是否有可续跑 spoo
 - **`wist-cost` 的 vendor 枚举**已扩到 `ALIYUN`（`wist-cost` 0.3.0 起）；同版本发布两侧，
   否则阿里云账单 manifest 会被旧消费方拒收；
 - 成本：18 个月回填的编排（现在是「一个范围跑一次」，外层脚本串）；COS 直传（现在只写本地目录）；
-- `exposure` 组（安全组 + 规则、路由、对等连接、NAT/CCN、CLB）；
+- `exposure` 组的规则明细（安全组/ACL/NAT 规则、路由表与路由条目）与 CLB/LB；
 - `env_ref` 的语义（设计 §9 缺口 3）：当前按配置直传，不做账号/项目/VPC 的切分推导；
 - `harvest_*` Prometheus 指标（报告已落盘，指标端点未接）；
 - 报告查询接口（现在只有文件）；

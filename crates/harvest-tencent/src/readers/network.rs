@@ -185,6 +185,7 @@ mod tests {
             region: "ap-guangzhou",
             region_name: "华南地区(广州)",
             projects: &EMPTY,
+            account_id: "",
         }
     }
 

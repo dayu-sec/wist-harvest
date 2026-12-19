@@ -274,6 +274,15 @@ impl Source for AwsSource {
         self.scope.clone()
     }
 
+    fn supported_types(&self) -> Vec<AssetType> {
+        vec![
+            AssetType::CloudHost,
+            AssetType::Eip,
+            AssetType::Vpc,
+            AssetType::SubNet,
+        ]
+    }
+
     fn plan(&self) -> Vec<WorkItem> {
         plan_items(
             &self.cfg,
@@ -338,23 +347,39 @@ impl Source for AwsSource {
                 )
                 .await
             }
+            AssetType::NetworkInterface
+            | AssetType::VpcPeering
+            | AssetType::CloudNetwork
+            | AssetType::SecurityGroup
+            | AssetType::NatGateway
+            | AssetType::NetworkAcl => Err(HarvestError::new(
+                ErrorClass::InvalidParam,
+                format!("AWS 暂不支持资产类型 {}", item.asset_type),
+            )
+            .with_region(&item.region)),
         }
     }
 
-    fn verify(&self, manifest: &Manifest) -> Result<(), HarvestError> {
-        harvest_core::integrity::verify_manifest(manifest, &self.allow_empty).map(|_| ())
+    fn verify(
+        &self,
+        manifest: &Manifest,
+    ) -> Result<
+        std::collections::BTreeMap<AssetType, harvest_core::integrity::TypeVerification>,
+        HarvestError,
+    > {
+        harvest_core::integrity::verify_manifest_types(manifest, &self.allow_empty)
     }
 
     fn coverage(&self) -> Coverage {
-        let all_types = self.cfg.enabled_types().len() == AssetType::ALL.len();
         Coverage {
-            scope: if self.regions_auto && all_types {
+            scope: if self.regions_auto && self.account.is_some() {
                 CoverageScope::Account
             } else {
                 CoverageScope::Partial
             },
             complete: false,
             account: self.account.clone(),
+            type_states: None,
         }
     }
 }

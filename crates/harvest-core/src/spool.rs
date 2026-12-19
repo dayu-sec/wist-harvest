@@ -86,6 +86,9 @@ pub struct ItemRecord {
     pub fetched_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// 失败类别（类型级聚合到 `coverage.type_states.error_class`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_class: Option<ErrorClass>,
 }
 
 impl ItemRecord {
@@ -105,6 +108,7 @@ impl ItemRecord {
             request_ids: Vec::new(),
             fetched_at: None,
             error: None,
+            error_class: None,
         }
     }
 
@@ -154,7 +158,13 @@ impl Manifest {
 
     /// 参与本轮计划的地域（来自工作项，不是配置，避免"配置写了但一项没采"）。
     pub fn planned_regions(&self) -> Vec<String> {
-        let mut regions: Vec<String> = self.items.iter().map(|r| r.region.clone()).collect();
+        // `global` 是账号级/全局资源工作项的占位地域，不是真实地域。
+        let mut regions: Vec<String> = self
+            .items
+            .iter()
+            .map(|r| r.region.clone())
+            .filter(|region| region != "global")
+            .collect();
         regions.sort();
         regions.dedup();
         regions
@@ -386,6 +396,7 @@ impl Spool {
         record.duration_ms = 0;
         record.completed = false;
         record.error = None;
+        record.error_class = None;
         record.fetched_at = None;
         self.save()
     }
@@ -434,6 +445,7 @@ impl Spool {
         record.fetched_at = Some(fetched_at);
         record.completed = true;
         record.error = None;
+        record.error_class = None;
         self.save()
     }
 
@@ -442,6 +454,7 @@ impl Spool {
         if let Some(record) = self.manifest.item_mut(item) {
             record.completed = false;
             record.error = Some(message);
+            record.error_class = Some(err.class);
         }
     }
 

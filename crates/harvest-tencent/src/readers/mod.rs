@@ -9,6 +9,7 @@
 pub mod billing;
 pub mod cvm;
 pub mod eip;
+pub mod first_tier;
 pub mod network;
 
 use std::collections::BTreeMap;
@@ -41,6 +42,8 @@ pub struct MapContext<'a> {
     pub region: &'a str,
     pub region_name: &'a str,
     pub projects: &'a BTreeMap<String, String>,
+    /// 当前运行账号的原始 AccountId（不带 `tencent:` 前缀）。未解析到账号时为空串。
+    pub account_id: &'a str,
 }
 
 /// 腾讯云的分页：`Limit` + `Offset` + `TotalCount`。
@@ -91,7 +94,11 @@ where
 
         let outcome = self
             .client
-            .call(&self.spec.action, Some(self.region), &Value::Object(body))
+            .call(
+                &self.spec.action,
+                (self.region != "global").then_some(self.region),
+                &Value::Object(body),
+            )
             .await
             .map_err(|err| err.with_region(self.region))?;
 

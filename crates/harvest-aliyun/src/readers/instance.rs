@@ -119,6 +119,7 @@ mod tests {
         MapContext {
             region: "cn-hangzhou",
             region_name: "华东1（杭州）",
+            account_id: "",
         }
     }
 

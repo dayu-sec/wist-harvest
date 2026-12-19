@@ -12,7 +12,7 @@ use crate::assemble;
 use crate::config::ServiceConfig;
 use crate::error::{ErrorClass, HarvestError};
 use crate::lease;
-use crate::model::{AssetType, Coverage};
+use crate::model::{AssetType, Coverage, TypeCollectionState};
 use crate::report::{ErrorEntry, ItemReport, RunReport, ScopeReport, TypeReport};
 use crate::scope::Scope;
 use crate::source::{CompleteSnapshot, Sink, Source, WorkItem};
@@ -301,6 +301,10 @@ where
     spool.set_state(RunState::Fetching);
     spool.save()?;
 
+    // 续跑 spool 已有数据也可能已经超限（§4.7）。
+    let coverage_account = source.coverage().account;
+    check_max_hosts(spool, svc, scope, coverage_account.as_deref())?;
+
     for item in plan {
         if cancel.is_cancelled() {
             return Err(HarvestError::new(
@@ -326,39 +330,113 @@ where
                 ));
             }
             Err(err) => {
+                // 类型级 partial 成功：单个工作项失败不中止整轮，登记后继续。
                 spool.fail_item(item, &err);
-                return Err(err);
+                spool.save()?;
+                crate::redact::warn(format!(
+                    "工作项 {} 失败（{}，继续其余工作项）: {err}",
+                    item.key(),
+                    err.class
+                ));
             }
         }
+        // 抓取期早停：主机数超过规模护栏立即中止，不再抓其余类型。
+        check_max_hosts(spool, svc, scope, coverage_account.as_deref())?;
     }
 
     trace.machine.advance(RunState::Spooled)?;
     spool.set_state(RunState::Spooled);
     spool.save()?;
 
-    // 完整性判定：不通过就 Aborted，绝不进入组装/发布。
-    source.verify(spool.manifest())?;
-    // `complete` 只能在这里置真：上面的 verify 已经挡掉了不完整的帧，
-    // 能走到这一行就说明这是采集器自己校验过的完整枚举。
-    //
-    // `scope` 还要按**实际计划到的类型**再收敛一次：少采一类却声称账号级全集，
-    // 会让下游把「这次没采」当成「已经不存在」（见 `Coverage::for_planned_types`）。
+    // 类型级完整性判定：全局结构错误仍 Aborted；单类型失败/部分成功进入 type_states。
+    let verification = source.verify(spool.manifest())?;
+    // 所有计划类型都 failed/skipped 时保持底线：Aborted 零帧。
+    let has_publishable = verification.values().any(|ver| {
+        matches!(
+            ver.state,
+            TypeCollectionState::Complete | TypeCollectionState::Partial
+        )
+    });
+    if !has_publishable {
+        let details = verification
+            .iter()
+            .filter(|(_, ver)| ver.state != TypeCollectionState::Complete)
+            .map(|(asset_type, ver)| {
+                format!(
+                    "{asset_type}: {}",
+                    ver.error
+                        .clone()
+                        .unwrap_or_else(|| ver.state.as_str().to_string())
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(HarvestError::integrity(format!(
+            "所有资产类型均采集失败或未采集，本轮中止（数据平面零帧）: {details}"
+        )));
+    }
+    // `scope` 只表达地域范围，不再按类型开关降级；类型级门控由 `type_states` 表达。
     let declared = source.coverage();
     let planned_types = spool.manifest().planned_types();
     let coverage = Coverage {
-        complete: true,
+        complete: false,
         ..declared.clone()
     }
     .for_planned_types(&planned_types);
-    if coverage.scope != declared.scope {
+    let missing_types = Coverage::missing_asset_types(&planned_types);
+    if !missing_types.is_empty() {
         crate::redact::warn(format!(
-            "本帧只采了 {:?}，缺 {:?}：覆盖范围从 {:?} 降为 partial（下游只 upsert、不判死）",
-            planned_types,
-            Coverage::missing_asset_types(&planned_types),
-            declared.scope
+            "本帧计划 {:?}，未计划 {:?}：相应类型在 type_states 中标记为 skipped（下游只 upsert、不判死）",
+            planned_types, missing_types
         ));
     }
-    let assembled = assemble::build_snapshot(spool, scope, coverage)?;
+    let assembled = assemble::build_snapshot(
+        spool,
+        scope,
+        coverage,
+        verification,
+        &source.supported_types(),
+        svc.service.max_hosts,
+    )?;
+    // 组装期可能把类型标为 failed（重复 ID、spool 文件缺失）。若已无任何可发布类型，
+    // 仍必须保持「零帧」底线。
+    let any_assembled = assembled
+        .snapshot
+        .coverage
+        .type_states
+        .as_ref()
+        .is_some_and(|states| {
+            states.values().any(|state| {
+                matches!(
+                    state.state,
+                    TypeCollectionState::Complete | TypeCollectionState::Partial
+                )
+            })
+        });
+    if !any_assembled {
+        let details = assembled
+            .snapshot
+            .coverage
+            .type_states
+            .as_ref()
+            .map(|states| {
+                states
+                    .iter()
+                    .filter(|(_, state)| state.state == TypeCollectionState::Failed)
+                    .map(|(asset_type, state)| {
+                        format!(
+                            "{asset_type}: {}",
+                            state.error.as_deref().unwrap_or("failed")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            })
+            .unwrap_or_default();
+        return Err(HarvestError::integrity(format!(
+            "所有资产类型均采集失败或组装失败，本轮中止（数据平面零帧）: {details}"
+        )));
+    }
     if assembled.duplicate_eip_rows > 0 {
         crate::redact::info(format!(
             "EIP 双路合并去重 {} 行（wanip 与 all 的重叠）",
@@ -391,13 +469,9 @@ where
     }
 
     let mut per_type: BTreeMap<AssetType, u64> = BTreeMap::new();
-    per_type.insert(
-        AssetType::CloudHost,
-        assembled.snapshot.stats.cloud_host.total,
-    );
-    per_type.insert(AssetType::Eip, assembled.snapshot.stats.eip.total);
-    per_type.insert(AssetType::Vpc, assembled.snapshot.stats.vpc.total);
-    per_type.insert(AssetType::SubNet, assembled.snapshot.stats.sub_net.total);
+    for asset_type in AssetType::ALL {
+        per_type.insert(asset_type, assembled.snapshot.stats.get(asset_type).total);
+    }
     let rows: u64 = per_type.values().sum();
 
     let complete = CompleteSnapshot {
@@ -419,6 +493,28 @@ where
     trace.machine.advance(RunState::Done)?;
     spool.set_state(RunState::Done);
     spool.save()?;
+    Ok(())
+}
+
+fn check_max_hosts(
+    spool: &Spool,
+    svc: &ServiceConfig,
+    scope: &Scope,
+    account: Option<&str>,
+) -> Result<(), HarvestError> {
+    let max_hosts = svc.service.max_hosts;
+    let hosts = spool.manifest().rows_of(AssetType::CloudHost);
+    if hosts > max_hosts {
+        return Err(HarvestError::new(
+            ErrorClass::Unsupported,
+            format!(
+                "账号 {} 主机数 {} 超过第一梯队上限 {}（超限账号中止，不发帧）",
+                account.unwrap_or(scope.source_code.as_str()),
+                hosts,
+                max_hosts
+            ),
+        ));
+    }
     Ok(())
 }
 

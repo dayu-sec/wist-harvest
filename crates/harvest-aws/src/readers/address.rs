@@ -103,6 +103,8 @@ fn map_address(address: &Address, region: &str) -> Result<Eip, HarvestError> {
         eip_charge_type: String::new(),
         deadline_date: String::new(),
         region: region.to_string(),
+        eip_network_interface_id: String::new(),
+        eip_private_address: String::new(),
     })
 }
 

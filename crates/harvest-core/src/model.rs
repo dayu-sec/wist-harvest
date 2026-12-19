@@ -110,14 +110,26 @@ pub enum AssetType {
     Eip,
     Vpc,
     SubNet,
+    NetworkInterface,
+    VpcPeering,
+    CloudNetwork,
+    SecurityGroup,
+    NatGateway,
+    NetworkAcl,
 }
 
 impl AssetType {
-    pub const ALL: [AssetType; 4] = [
+    pub const ALL: [AssetType; 10] = [
         AssetType::CloudHost,
         AssetType::Eip,
         AssetType::Vpc,
         AssetType::SubNet,
+        AssetType::NetworkInterface,
+        AssetType::VpcPeering,
+        AssetType::CloudNetwork,
+        AssetType::SecurityGroup,
+        AssetType::NatGateway,
+        AssetType::NetworkAcl,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -126,6 +138,12 @@ impl AssetType {
             Self::Eip => "EIP",
             Self::Vpc => "VPC",
             Self::SubNet => "SUB_NET",
+            Self::NetworkInterface => "NETWORK_INTERFACE",
+            Self::VpcPeering => "VPC_PEERING",
+            Self::CloudNetwork => "CLOUD_NETWORK",
+            Self::SecurityGroup => "SECURITY_GROUP",
+            Self::NatGateway => "NAT_GATEWAY",
+            Self::NetworkAcl => "NETWORK_ACL",
         }
     }
 }
@@ -145,6 +163,12 @@ impl std::str::FromStr for AssetType {
             "EIP" => Ok(Self::Eip),
             "VPC" => Ok(Self::Vpc),
             "SUB_NET" => Ok(Self::SubNet),
+            "NETWORK_INTERFACE" => Ok(Self::NetworkInterface),
+            "VPC_PEERING" => Ok(Self::VpcPeering),
+            "CLOUD_NETWORK" => Ok(Self::CloudNetwork),
+            "SECURITY_GROUP" => Ok(Self::SecurityGroup),
+            "NAT_GATEWAY" => Ok(Self::NatGateway),
+            "NETWORK_ACL" => Ok(Self::NetworkAcl),
             other => Err(format!("unknown asset type: {other}")),
         }
     }
@@ -299,6 +323,12 @@ pub struct Eip {
     pub eip_charge_type: String,
     pub deadline_date: String,
     pub region: String,
+    /// 公网 IP 关联的网卡 ID（`NetworkInterfaceId`）；云 API 不返回时为空。
+    #[serde(default)]
+    pub eip_network_interface_id: String,
+    /// 公网 IP 关联的私网地址（`PrivateAddressIp`）；云 API 不返回时为空。
+    #[serde(default)]
+    pub eip_private_address: String,
 }
 
 /// VPC（交接文档 §3.4）。
@@ -433,6 +463,269 @@ impl Default for Subnet {
     }
 }
 
+/// 规则采集状态（§3.3）。第一梯队规则明细后置，对象上先占位。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RulesState {
+    pub state: RuleCollectionState,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub parts: BTreeMap<String, RuleCollectionState>,
+}
+
+impl Default for RulesState {
+    fn default() -> Self {
+        Self {
+            state: RuleCollectionState::Unknown,
+            parts: BTreeMap::new(),
+        }
+    }
+}
+
+impl RulesState {
+    pub fn not_applicable() -> Self {
+        Self {
+            state: RuleCollectionState::NotApplicable,
+            parts: BTreeMap::new(),
+        }
+    }
+
+    pub fn not_collected(parts: &[&str]) -> Self {
+        Self {
+            state: RuleCollectionState::NotCollected,
+            parts: parts
+                .iter()
+                .map(|part| ((*part).to_string(), RuleCollectionState::NotCollected))
+                .collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleCollectionState {
+    NotApplicable,
+    NotCollected,
+    CollectedEmpty,
+    Collected,
+    Partial,
+    Failed,
+    PermissionDenied,
+    Unknown,
+}
+
+impl RuleCollectionState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotApplicable => "not_applicable",
+            Self::NotCollected => "not_collected",
+            Self::CollectedEmpty => "collected_empty",
+            Self::Collected => "collected",
+            Self::Partial => "partial",
+            Self::Failed => "failed",
+            Self::PermissionDenied => "permission_denied",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// 弹性网卡上的一个私网 IP。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkInterfacePrivateIp {
+    pub address: String,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub is_primary: Presence<bool>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub public_ip_address: Presence<String>,
+}
+
+/// 弹性网卡（ENI，§4.3.1）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkInterface {
+    pub src_resource_id: String,
+    pub resource_name: String,
+    pub region: String,
+    pub region_name: String,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub vpc_id: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub subnet_id: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub instance_id: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub mac_address: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub is_primary: Presence<bool>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub status: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub zone: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub private_ips: Presence<Vec<NetworkInterfacePrivateIp>>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub ipv6_addresses: Presence<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub security_group_ids: Presence<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub description: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub created_time: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub tags: Presence<Vec<Tag>>,
+    #[serde(default)]
+    pub rules_state: RulesState,
+}
+
+/// 对等连接（§4.3.2）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VpcPeering {
+    pub src_resource_id: String,
+    pub resource_name: String,
+    pub region: String,
+    pub region_name: String,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub vpc_id: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub vpc_account_id: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub vpc_region: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub peer_vpc_id: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub peer_account_id: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub peer_region: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub status: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub bandwidth_mbps: Presence<i64>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub description: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub created_time: Presence<String>,
+    #[serde(default)]
+    pub rules_state: RulesState,
+}
+
+/// 云联网关联实例（§4.3.3）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudNetworkAttachment {
+    pub identity_key: String,
+    pub instance_type: String,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub reported_instance_type: Presence<String>,
+    pub instance_id: String,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub instance_name: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub instance_region: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub instance_account_id: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub status: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub attached_at: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub route_table_id: Presence<String>,
+}
+
+/// 云联网 CCN / CEN（§4.3.3）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudNetwork {
+    pub src_resource_id: String,
+    pub resource_name: String,
+    pub account_id: String,
+    pub region: String,
+    pub region_name: String,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub status: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub bandwidth_mode: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub route_mode: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub description: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub created_time: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub tags: Presence<Vec<Tag>>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub attachments: Presence<Vec<CloudNetworkAttachment>>,
+    #[serde(default)]
+    pub rules_state: RulesState,
+}
+
+/// 安全组（§4.3.4）。规则明细后置。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecurityGroup {
+    pub src_resource_id: String,
+    pub resource_name: String,
+    pub region: String,
+    pub region_name: String,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub description: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub resource_group_id: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub created_time: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub tags: Presence<Vec<Tag>>,
+    #[serde(default)]
+    pub rules_state: RulesState,
+}
+
+/// NAT 网关（§4.3.5）。SNAT/DNAT 规则后置。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NatGateway {
+    pub src_resource_id: String,
+    pub resource_name: String,
+    pub region: String,
+    pub region_name: String,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub vpc_id: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub zone: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub nat_type: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub status: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub spec: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub bandwidth_mbps: Presence<i64>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub public_ip_addresses: Presence<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub security_group_ids: Presence<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub description: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub created_time: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub tags: Presence<Vec<Tag>>,
+    #[serde(default)]
+    pub rules_state: RulesState,
+}
+
+/// 网络 ACL（§4.3.6）。规则明细后置。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkAcl {
+    pub src_resource_id: String,
+    pub resource_name: String,
+    pub region: String,
+    pub region_name: String,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub vpc_id: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub subnet_ids: Presence<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub description: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub created_time: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub tags: Presence<Vec<Tag>>,
+    #[serde(default)]
+    pub rules_state: RulesState,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Assets {
     #[serde(rename = "CLOUD_HOST")]
@@ -443,6 +736,18 @@ pub struct Assets {
     pub vpc: Vec<Vpc>,
     #[serde(rename = "SUB_NET")]
     pub sub_net: Vec<Subnet>,
+    #[serde(rename = "NETWORK_INTERFACE", default)]
+    pub network_interface: Vec<NetworkInterface>,
+    #[serde(rename = "VPC_PEERING", default)]
+    pub vpc_peering: Vec<VpcPeering>,
+    #[serde(rename = "CLOUD_NETWORK", default)]
+    pub cloud_network: Vec<CloudNetwork>,
+    #[serde(rename = "SECURITY_GROUP", default)]
+    pub security_group: Vec<SecurityGroup>,
+    #[serde(rename = "NAT_GATEWAY", default)]
+    pub nat_gateway: Vec<NatGateway>,
+    #[serde(rename = "NETWORK_ACL", default)]
+    pub network_acl: Vec<NetworkAcl>,
 }
 
 /// `stats` 是完整性证据，不是下游必需字段。
@@ -463,6 +768,18 @@ pub struct Stats {
     pub vpc: TypeStat,
     #[serde(rename = "SUB_NET")]
     pub sub_net: TypeStat,
+    #[serde(rename = "NETWORK_INTERFACE", default)]
+    pub network_interface: TypeStat,
+    #[serde(rename = "VPC_PEERING", default)]
+    pub vpc_peering: TypeStat,
+    #[serde(rename = "CLOUD_NETWORK", default)]
+    pub cloud_network: TypeStat,
+    #[serde(rename = "SECURITY_GROUP", default)]
+    pub security_group: TypeStat,
+    #[serde(rename = "NAT_GATEWAY", default)]
+    pub nat_gateway: TypeStat,
+    #[serde(rename = "NETWORK_ACL", default)]
+    pub network_acl: TypeStat,
 }
 
 impl Stats {
@@ -472,6 +789,12 @@ impl Stats {
             AssetType::Eip => &self.eip,
             AssetType::Vpc => &self.vpc,
             AssetType::SubNet => &self.sub_net,
+            AssetType::NetworkInterface => &self.network_interface,
+            AssetType::VpcPeering => &self.vpc_peering,
+            AssetType::CloudNetwork => &self.cloud_network,
+            AssetType::SecurityGroup => &self.security_group,
+            AssetType::NatGateway => &self.nat_gateway,
+            AssetType::NetworkAcl => &self.network_acl,
         }
     }
 }
@@ -508,6 +831,66 @@ pub struct Coverage {
     /// 本帧覆盖的云账号键（`vendor:AccountId`）。取不到就是 `None`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
+    /// 类型级采集状态（`NETWORK_INTERFACE` → complete/partial/failed/skipped）。
+    /// 旧快照没有这个键时回退旧语义（scope + complete + account）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub type_states: Option<BTreeMap<AssetType, TypeState>>,
+}
+
+/// 单类型采集状态。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TypeState {
+    pub state: TypeCollectionState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_class: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_items: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_items: Option<u64>,
+}
+
+impl TypeState {
+    pub fn complete() -> Self {
+        Self {
+            state: TypeCollectionState::Complete,
+            error_class: None,
+            error: None,
+            completed_items: None,
+            failed_items: None,
+        }
+    }
+
+    pub fn skipped() -> Self {
+        Self {
+            state: TypeCollectionState::Skipped,
+            error_class: None,
+            error: None,
+            completed_items: None,
+            failed_items: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TypeCollectionState {
+    Complete,
+    Partial,
+    Failed,
+    Skipped,
+}
+
+impl TypeCollectionState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Complete => "complete",
+            Self::Partial => "partial",
+            Self::Failed => "failed",
+            Self::Skipped => "skipped",
+        }
+    }
 }
 
 impl Coverage {
@@ -517,24 +900,15 @@ impl Coverage {
             scope: CoverageScope::Partial,
             complete: false,
             account: None,
+            type_states: None,
         }
     }
 
-    /// 按**本轮实际计划到的类型**收敛 `scope`。
+    /// 兼容旧调用点：类型开关不再让 `scope` 降级为 `partial`。
     ///
-    /// `account` 的含义是「账号可见地域全集都已采到」，它成立的前提是**组内每一类都采了**。
-    /// `mode=snapshot` 的替换语义作用域不含资产类型，所以只采了部分类型却声称 `account`，
-    /// 等于告诉下游「没出现的类型已经不在了」—— 那会把用户主动关掉的类型整类误删。
-    ///
-    /// 因此这里做最后一道收敛：声明的类型集合不是全集，就把 `scope` 降为 `partial`
-    /// （下游只 upsert、不判死）。这条规则放在 core，任何 `Source` 都绕不过去。
-    pub fn for_planned_types(mut self, planned: &[AssetType]) -> Self {
-        if self.scope != CoverageScope::Account {
-            return self;
-        }
-        if !covers_every_asset_type(planned) {
-            self.scope = CoverageScope::Partial;
-        }
+    /// 类型级状态改由 `type_states` 逐类型声明（关闭的类型为 `skipped`，
+    /// `complete` 为 false）；`scope` 只表达地域范围是否为账号全集。
+    pub fn for_planned_types(self, _planned: &[AssetType]) -> Self {
         self
     }
 
@@ -545,12 +919,6 @@ impl Coverage {
             .filter(|asset_type| !planned.contains(asset_type))
             .collect()
     }
-}
-
-fn covers_every_asset_type(planned: &[AssetType]) -> bool {
-    AssetType::ALL
-        .iter()
-        .all(|asset_type| planned.contains(asset_type))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -573,6 +941,7 @@ mod tests {
             scope: CoverageScope::Account,
             complete: true,
             account: Some("tencent:1300000000".to_string()),
+            type_states: None,
         };
         assert_eq!(
             serde_json::to_value(&full).unwrap(),
@@ -593,26 +962,25 @@ mod tests {
     }
 
     #[test]
-    fn account_scope_requires_every_asset_type() {
+    fn account_scope_is_not_downgraded_by_type_subset() {
         let full = Coverage {
             scope: CoverageScope::Account,
             complete: true,
-            account: None,
+            account: Some("tencent:1300000000".to_string()),
+            type_states: None,
         };
         assert_eq!(
             full.clone().for_planned_types(&AssetType::ALL).scope,
-            CoverageScope::Account,
-            "四类齐全才允许声明账号级全集"
+            CoverageScope::Account
         );
 
-        // 少一类就是子集：关掉 `assets.eip` 时绝不能声称 account。
+        // 少一类时 scope 仍为 account；是否可清扫由 type_states 逐类型门控。
         let subset = [AssetType::CloudHost, AssetType::Vpc, AssetType::SubNet];
         assert_eq!(
             full.clone().for_planned_types(&subset).scope,
-            CoverageScope::Partial,
-            "缺类型必须降级为 partial，否则下游会把空数组当成『这类没了』"
+            CoverageScope::Account
         );
-        assert_eq!(Coverage::missing_asset_types(&subset), vec![AssetType::Eip]);
+        assert_eq!(Coverage::missing_asset_types(&subset).len(), 7);
 
         // 已经是 partial 的不会被「升级」。
         let partial = Coverage::partial();
@@ -620,6 +988,31 @@ mod tests {
             partial.for_planned_types(&AssetType::ALL).scope,
             CoverageScope::Partial
         );
+    }
+
+    #[test]
+    fn legacy_snapshot_keys_still_deserialize() {
+        let assets: Assets = serde_json::from_value(serde_json::json!({
+            "CLOUD_HOST": [],
+            "EIP": [],
+            "VPC": [],
+            "SUB_NET": []
+        }))
+        .expect("旧快照缺新键应能反序列化");
+        assert!(assets.network_interface.is_empty());
+        assert!(assets.vpc_peering.is_empty());
+        assert!(assets.cloud_network.is_empty());
+        assert!(assets.security_group.is_empty());
+        assert!(assets.nat_gateway.is_empty());
+        assert!(assets.network_acl.is_empty());
+
+        let coverage: Coverage = serde_json::from_value(serde_json::json!({
+            "scope": "account",
+            "complete": true,
+            "account": "tencent:1300000000"
+        }))
+        .expect("旧快照 coverage 缺 type_states 应能反序列化");
+        assert!(coverage.type_states.is_none());
     }
 
     #[test]

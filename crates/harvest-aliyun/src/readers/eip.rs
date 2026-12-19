@@ -40,6 +40,30 @@ pub fn map_address(obj: &Map<String, Value>, ctx: &MapContext<'_>) -> Result<Eip
         }
     };
 
+    let instance_type = as_str(obj.get("InstanceType"));
+    let instance_id = as_str(obj.get("InstanceId"));
+    let network_interface_id = {
+        let explicit = as_str(obj.get("NetworkInterfaceId"));
+        if !explicit.is_empty() {
+            explicit
+        } else if matches!(
+            instance_type.trim().to_ascii_uppercase().as_str(),
+            "ENI" | "NETWORKINTERFACE" | "NETWORK_INTERFACE"
+        ) {
+            instance_id.clone()
+        } else {
+            String::new()
+        }
+    };
+    let private_address = {
+        let explicit = as_str(obj.get("PrivateIpAddress"));
+        if explicit.is_empty() {
+            as_str(obj.get("PrivateAddressIp"))
+        } else {
+            explicit
+        }
+    };
+
     Ok(Eip {
         source_asset_id: id,
         asset_name: name,
@@ -47,13 +71,15 @@ pub fn map_address(obj: &Map<String, Value>, ctx: &MapContext<'_>) -> Result<Eip
         eip_address_type: "EIP".to_string(),
         eip_address_ip: ip,
         eip_address_status: as_str(obj.get("Status")),
-        eip_instance_type: as_str(obj.get("InstanceType")),
-        eip_instance_id: as_str(obj.get("InstanceId")),
+        eip_instance_type: instance_type,
+        eip_instance_id: instance_id,
         eip_provider: as_str(obj.get("ISP")),
         eip_bandwidth: as_i64(obj.get("Bandwidth")).unwrap_or(0),
         eip_charge_type: as_str(obj.get("InternetChargeType")),
         deadline_date: as_str(obj.get("ExpiredTime")),
         region: ctx.region.to_string(),
+        eip_network_interface_id: network_interface_id,
+        eip_private_address: private_address,
     })
 }
 
@@ -66,6 +92,7 @@ mod tests {
         MapContext {
             region: "cn-hangzhou",
             region_name: "华东1（杭州）",
+            account_id: "",
         }
     }
 

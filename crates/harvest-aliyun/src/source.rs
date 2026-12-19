@@ -28,7 +28,7 @@ use harvest_core::spool::{Manifest, Spool};
 use serde_json::Value;
 
 use crate::client::{AliyunClient, ApiAction, ClientOptions, RetrySpec};
-use crate::readers::{MapContext, PageSpec, billing, eip, instance, network, paginate};
+use crate::readers::{MapContext, PageSpec, billing, eip, first_tier, instance, network, paginate};
 use crate::value::{as_str, inner_items};
 
 pub const DESCRIBE_REGIONS: ApiAction = ApiAction {
@@ -238,7 +238,103 @@ impl AliyunSource {
                 .find(|r| r.code == region)
                 .map(|r| r.name.as_str())
                 .unwrap_or(""),
+            account_id: self
+                .account
+                .as_deref()
+                .and_then(|account| account.split_once(':').map(|(_, id)| id))
+                .unwrap_or(""),
         }
+    }
+
+    /// CEN：账号级全局资源；先分页列 CEN，再逐个分页拉关联子实例并嵌套到行内。
+    async fn fetch_cloud_networks(
+        &self,
+        item: &WorkItem,
+        spool: &mut Spool,
+    ) -> Result<FetchStat, HarvestError> {
+        let ctx = self.map_context(&item.region);
+        let cen_spec = PageSpec {
+            action: first_tier::DESCRIBE_CENS,
+            outer_key: first_tier::CEN_OUTER_KEY,
+            inner_key: first_tier::CEN_INNER_KEY,
+            max_page_size: 50,
+            extra_params: Vec::new(),
+        };
+        let mut raw_cens: Vec<Value> = Vec::new();
+        let cen_stat = paginate(
+            &self.client,
+            &cen_spec,
+            &item.region,
+            self.page_size,
+            |obj| Ok(Value::Object(obj.clone())),
+            |rows: &[Value]| {
+                raw_cens.extend_from_slice(rows);
+                Ok(())
+            },
+        )
+        .await?;
+        let mut rows = Vec::with_capacity(raw_cens.len());
+        let mut pages = cen_stat.pages;
+        let mut retries = cen_stat.retries;
+        let mut duration_ms = cen_stat.duration_ms;
+        let mut request_ids = cen_stat.request_ids;
+        for raw in &raw_cens {
+            let obj = raw.as_object().ok_or_else(|| {
+                HarvestError::data_format("DescribeCens 的数组元素不是对象")
+                    .with_action(first_tier::DESCRIBE_CENS.name)
+                    .with_region(&item.region)
+            })?;
+            let cen_id = as_str(obj.get("CenId"));
+            let mut raw_attachments: Vec<Value> = Vec::new();
+            let att_spec = PageSpec {
+                action: first_tier::DESCRIBE_CEN_ATTACHED_CHILD_INSTANCES,
+                outer_key: first_tier::CEN_ATTACHED_CHILD_OUTER_KEY,
+                inner_key: first_tier::CEN_ATTACHED_CHILD_INNER_KEY,
+                max_page_size: 50,
+                extra_params: vec![("CenId".to_string(), cen_id.clone())],
+            };
+            let att_stat = paginate(
+                &self.client,
+                &att_spec,
+                &item.region,
+                self.page_size,
+                |obj| Ok(Value::Object(obj.clone())),
+                |rows: &[Value]| {
+                    raw_attachments.extend_from_slice(rows);
+                    Ok(())
+                },
+            )
+            .await?;
+            pages += att_stat.pages;
+            retries += att_stat.retries;
+            duration_ms += att_stat.duration_ms;
+            request_ids.extend(att_stat.request_ids);
+            let mut attachments = Vec::with_capacity(raw_attachments.len());
+            for raw_attachment in &raw_attachments {
+                let attachment_obj = raw_attachment.as_object().ok_or_else(|| {
+                    HarvestError::data_format(
+                        "DescribeCenAttachedChildInstances 的数组元素不是对象",
+                    )
+                    .with_action(first_tier::DESCRIBE_CEN_ATTACHED_CHILD_INSTANCES.name)
+                    .with_region(&item.region)
+                })?;
+                attachments.push(first_tier::map_cen_attachment(attachment_obj, &cen_id)?);
+            }
+            rows.push(first_tier::map_cloud_network(obj, &ctx, attachments)?);
+        }
+        let rows_count = rows.len() as u64;
+        if !rows.is_empty() {
+            spool.append_rows(item, &rows).map_err(HarvestError::from)?;
+        }
+        Ok(FetchStat {
+            rows: rows_count,
+            pages,
+            completeness: Some(harvest_core::source::Completeness::Exhausted),
+            expected_rows: None,
+            retries,
+            request_ids,
+            duration_ms,
+        })
     }
 }
 
@@ -277,6 +373,48 @@ pub fn plan_items(cfg: &SourceConfig, regions: &[String]) -> Vec<WorkItem> {
                 LANE_DEFAULT,
             ));
         }
+        if cfg.assets.network_interface {
+            items.push(WorkItem::new(
+                AssetType::NetworkInterface,
+                region.clone(),
+                LANE_DEFAULT,
+            ));
+        }
+        if cfg.assets.vpc_peering {
+            items.push(WorkItem::new(
+                AssetType::VpcPeering,
+                region.clone(),
+                LANE_DEFAULT,
+            ));
+        }
+        if cfg.assets.security_group {
+            items.push(WorkItem::new(
+                AssetType::SecurityGroup,
+                region.clone(),
+                LANE_DEFAULT,
+            ));
+        }
+        if cfg.assets.nat_gateway {
+            items.push(WorkItem::new(
+                AssetType::NatGateway,
+                region.clone(),
+                LANE_DEFAULT,
+            ));
+        }
+        if cfg.assets.network_acl {
+            items.push(WorkItem::new(
+                AssetType::NetworkAcl,
+                region.clone(),
+                LANE_DEFAULT,
+            ));
+        }
+    }
+    if cfg.assets.cloud_network {
+        items.push(WorkItem::new(
+            AssetType::CloudNetwork,
+            harvest_core::assemble::GLOBAL_REGION,
+            LANE_DEFAULT,
+        ));
     }
     items
 }
@@ -320,6 +458,7 @@ impl Source for AliyunSource {
                     outer_key: instance::OUTER_KEY,
                     inner_key: instance::INNER_KEY,
                     max_page_size: 100,
+                    extra_params: Vec::new(),
                 };
                 paginate(
                     &self.client,
@@ -337,6 +476,7 @@ impl Source for AliyunSource {
                     outer_key: eip::OUTER_KEY,
                     inner_key: eip::INNER_KEY,
                     max_page_size: eip::MAX_PAGE_SIZE,
+                    extra_params: Vec::new(),
                 };
                 paginate(
                     &self.client,
@@ -354,6 +494,7 @@ impl Source for AliyunSource {
                     outer_key: network::VPC_OUTER_KEY,
                     inner_key: network::VPC_INNER_KEY,
                     max_page_size: network::MAX_PAGE_SIZE,
+                    extra_params: Vec::new(),
                 };
                 paginate(
                     &self.client,
@@ -371,6 +512,7 @@ impl Source for AliyunSource {
                     outer_key: network::VSWITCH_OUTER_KEY,
                     inner_key: network::VSWITCH_INNER_KEY,
                     max_page_size: network::MAX_PAGE_SIZE,
+                    extra_params: Vec::new(),
                 };
                 paginate(
                     &self.client,
@@ -382,26 +524,120 @@ impl Source for AliyunSource {
                 )
                 .await
             }
+            AssetType::NetworkInterface => {
+                let spec = PageSpec {
+                    action: first_tier::DESCRIBE_NETWORK_INTERFACES,
+                    outer_key: first_tier::NETWORK_INTERFACE_OUTER_KEY,
+                    inner_key: first_tier::NETWORK_INTERFACE_INNER_KEY,
+                    max_page_size: 100,
+                    extra_params: Vec::new(),
+                };
+                paginate(
+                    &self.client,
+                    &spec,
+                    &item.region,
+                    page_size,
+                    |obj| first_tier::map_network_interface(obj, &ctx),
+                    |rows| spool.append_rows(item, rows).map_err(HarvestError::from),
+                )
+                .await
+            }
+            AssetType::VpcPeering => {
+                let spec = PageSpec {
+                    action: first_tier::DESCRIBE_VPC_PEER_CONNECTIONS,
+                    outer_key: first_tier::VPC_PEER_CONNECTION_OUTER_KEY,
+                    inner_key: first_tier::VPC_PEER_CONNECTION_INNER_KEY,
+                    max_page_size: 50,
+                    extra_params: Vec::new(),
+                };
+                paginate(
+                    &self.client,
+                    &spec,
+                    &item.region,
+                    page_size,
+                    |obj| first_tier::map_vpc_peering(obj, &ctx),
+                    |rows| spool.append_rows(item, rows).map_err(HarvestError::from),
+                )
+                .await
+            }
+            AssetType::SecurityGroup => {
+                let spec = PageSpec {
+                    action: first_tier::DESCRIBE_SECURITY_GROUPS,
+                    outer_key: first_tier::SECURITY_GROUP_OUTER_KEY,
+                    inner_key: first_tier::SECURITY_GROUP_INNER_KEY,
+                    max_page_size: 100,
+                    extra_params: Vec::new(),
+                };
+                paginate(
+                    &self.client,
+                    &spec,
+                    &item.region,
+                    page_size,
+                    |obj| first_tier::map_security_group(obj, &ctx),
+                    |rows| spool.append_rows(item, rows).map_err(HarvestError::from),
+                )
+                .await
+            }
+            AssetType::NatGateway => {
+                let spec = PageSpec {
+                    action: first_tier::DESCRIBE_NAT_GATEWAYS,
+                    outer_key: first_tier::NAT_GATEWAY_OUTER_KEY,
+                    inner_key: first_tier::NAT_GATEWAY_INNER_KEY,
+                    max_page_size: 50,
+                    extra_params: Vec::new(),
+                };
+                paginate(
+                    &self.client,
+                    &spec,
+                    &item.region,
+                    page_size,
+                    |obj| first_tier::map_nat_gateway(obj, &ctx),
+                    |rows| spool.append_rows(item, rows).map_err(HarvestError::from),
+                )
+                .await
+            }
+            AssetType::NetworkAcl => {
+                let spec = PageSpec {
+                    action: first_tier::DESCRIBE_NETWORK_ACLS,
+                    outer_key: first_tier::NETWORK_ACL_OUTER_KEY,
+                    inner_key: first_tier::NETWORK_ACL_INNER_KEY,
+                    max_page_size: 50,
+                    extra_params: Vec::new(),
+                };
+                paginate(
+                    &self.client,
+                    &spec,
+                    &item.region,
+                    page_size,
+                    |obj| first_tier::map_network_acl(obj, &ctx),
+                    |rows| spool.append_rows(item, rows).map_err(HarvestError::from),
+                )
+                .await
+            }
+            AssetType::CloudNetwork => self.fetch_cloud_networks(item, spool).await,
         }
     }
 
-    fn verify(&self, manifest: &Manifest) -> Result<(), HarvestError> {
-        harvest_core::integrity::verify_manifest(manifest, &self.allow_empty).map(|_| ())
+    fn verify(
+        &self,
+        manifest: &Manifest,
+    ) -> Result<BTreeMap<AssetType, harvest_core::integrity::TypeVerification>, HarvestError> {
+        harvest_core::integrity::verify_manifest_types(manifest, &self.allow_empty)
     }
 
     /// 只有 `regions = "auto"`（`DescribeRegions` 拿账号可见地域全集）**且四类资产全采**
     /// 才敢声称账号级全量。
     fn coverage(&self) -> Coverage {
-        let all_types = self.cfg.enabled_types().len() == AssetType::ALL.len();
         Coverage {
-            scope: if self.regions_auto && all_types {
+            scope: if self.regions_auto && self.account.is_some() {
                 CoverageScope::Account
             } else {
                 CoverageScope::Partial
             },
-            // 由运行器在 verify 通过后置真；这里不做判断。
+            // 由运行器按类型级校验结果填写；这里不做判断。
             complete: false,
             account: self.account.clone(),
+            type_states: None,
         }
     }
 }
@@ -456,8 +692,25 @@ access_key_secret = { env = "SEC_ALIYUN_ACCESS_KEY_SECRET" }
             &cfg(),
             &["cn-hangzhou".to_string(), "cn-beijing".to_string()],
         );
-        assert_eq!(items.len(), 2 * 4, "每地域：主机1 + EIP1 + VPC1 + 子网1");
-        assert!(items.iter().all(|item| item.lane == LANE_DEFAULT));
+        assert_eq!(
+            items.len(),
+            2 * 9 + 1,
+            "每地域 9 类 + 全局 1 条 CLOUD_NETWORK"
+        );
+        assert!(
+            items
+                .iter()
+                .filter(|item| item.asset_type != AssetType::CloudNetwork)
+                .all(|item| item.lane == LANE_DEFAULT)
+        );
+        assert_eq!(
+            items
+                .iter()
+                .filter(|item| item.asset_type == AssetType::CloudNetwork)
+                .count(),
+            1,
+            "全局资源每轮只采一次"
+        );
     }
 
     #[test]
@@ -466,7 +719,7 @@ access_key_secret = { env = "SEC_ALIYUN_ACCESS_KEY_SECRET" }
         cfg.assets.eip = false;
         cfg.assets.subnet = false;
         let items = plan_items(&cfg, &["cn-hangzhou".to_string()]);
-        assert_eq!(items.len(), 2);
+        assert_eq!(items.len(), 8, "9 类 - 2 + 全局 1");
     }
 
     #[tokio::test]

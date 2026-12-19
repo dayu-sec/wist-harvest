@@ -243,6 +243,99 @@ fn inventory_handler(action: &str, params: &Value) -> Value {
                 "Tags": {"Tag": []}
             }]}
         }),
+        "DescribeNetworkInterfaces" => json!({
+            "RequestId": "req-enis",
+            "TotalCount": 1,
+            "NetworkInterfaces": {"NetworkInterface": [{
+                "NetworkInterfaceId": "eni-1",
+                "NetworkInterfaceName": "primary-eni",
+                "VpcId": "vpc-1",
+                "VSwitchId": "vsw-1",
+                "ZoneId": "cn-hangzhou-h",
+                "InstanceId": "i-1",
+                "MacAddress": "00:11:22:33:44:55",
+                "Type": "Primary",
+                "Status": "Available",
+                "CreationTime": "2026-10-01T10:00:00Z",
+                "PrivateIpSets": {"PrivateIpSet": [
+                    {"PrivateIpAddress": "10.0.1.10", "Primary": true}
+                ]},
+                "SecurityGroupIds": {"SecurityGroupId": ["sg-1"]}
+            }]}
+        }),
+        "DescribeVpcPeerConnections" => json!({
+            "RequestId": "req-peering",
+            "TotalCount": 1,
+            "VpcPeerConnections": {"VpcPeerConnection": [{
+                "VpcPeerConnectionId": "pcx-1",
+                "Name": "peer-a",
+                "VpcId": "vpc-1",
+                "AcceptingVpcId": "vpc-2",
+                "AcceptingRegionId": "cn-shanghai",
+                "AcceptingAliUid": "1234567891",
+                "Status": "Activated",
+                "Bandwidth": 100,
+                "GmtCreate": "2026-10-01T10:00:00Z"
+            }]}
+        }),
+        "DescribeCens" => json!({
+            "RequestId": "req-cens",
+            "TotalCount": 1,
+            "Cens": {"Cen": [{
+                "CenId": "cen-1",
+                "CenName": "global-cen",
+                "Status": "Active",
+                "CreationTime": "2026-10-01T10:00:00Z"
+            }]}
+        }),
+        "DescribeCenAttachedChildInstances" => json!({
+            "RequestId": "req-cen-children",
+            "TotalCount": 1,
+            "ChildInstances": {"ChildInstance": [{
+                "ChildInstanceId": "vpc-2",
+                "ChildInstanceType": "VPC",
+                "ChildInstanceName": "peer-vpc",
+                "ChildInstanceRegionId": "cn-shanghai",
+                "Status": "Attached",
+                "ChildInstanceAttachTime": "2026-10-01T10:00:00Z"
+            }]}
+        }),
+        "DescribeSecurityGroups" => json!({
+            "RequestId": "req-sgs",
+            "TotalCount": 1,
+            "SecurityGroups": {"SecurityGroup": [{
+                "SecurityGroupId": "sg-1",
+                "SecurityGroupName": "web-sg",
+                "Description": "web",
+                "ResourceGroupId": "rg-1",
+                "CreationTime": "2026-10-01T10:00:00Z"
+            }]}
+        }),
+        "DescribeNatGateways" => json!({
+            "RequestId": "req-nats",
+            "TotalCount": 1,
+            "NatGateways": {"NatGateway": [{
+                "NatGatewayId": "nat-1",
+                "Name": "egress-nat",
+                "VpcId": "vpc-1",
+                "ZoneId": "cn-hangzhou-h",
+                "NatType": "Enhanced",
+                "Status": "Available",
+                "Spec": "Small",
+                "CreationTime": "2026-10-01T10:00:00Z"
+            }]}
+        }),
+        "DescribeNetworkAcls" => json!({
+            "RequestId": "req-acls",
+            "TotalCount": 1,
+            "NetworkAcls": {"NetworkAcl": [{
+                "NetworkAclId": "acl-1",
+                "NetworkAclName": "prod-acl",
+                "VpcId": "vpc-1",
+                "Resources": [{"ResourceType": "VSwitch", "ResourceId": "vsw-1"}],
+                "CreationTime": "2026-10-01T10:00:00Z"
+            }]}
+        }),
         other => json!({
             "RequestId": "req-unknown",
             "Code": "InvalidAction",
@@ -493,6 +586,86 @@ async fn inventory_group_end_to_end() {
     assert_eq!(payload["coverage"]["scope"], json!("account"));
     assert_eq!(payload["coverage"]["complete"], json!(true));
     assert_eq!(payload["coverage"]["account"], json!("aliyun:1234567890"));
+    assert_eq!(
+        payload["assets"]["NETWORK_INTERFACE"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        payload["assets"]["VPC_PEERING"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(
+        payload["assets"]["CLOUD_NETWORK"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(
+        payload["assets"]["CLOUD_NETWORK"][0]["attachments"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        payload["assets"]["SECURITY_GROUP"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        payload["assets"]["NAT_GATEWAY"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(
+        payload["assets"]["NETWORK_ACL"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(
+        payload["coverage"]["type_states"]["NETWORK_INTERFACE"]["state"],
+        json!("complete")
+    );
+
+    let eni = &payload["assets"]["NETWORK_INTERFACE"][0];
+    assert_eq!(eni["src_resource_id"], json!("eni-1"));
+    assert_eq!(
+        eni["subnet_id"],
+        json!("vsw-1"),
+        "VSwitchId 映射为 subnet_id"
+    );
+    assert_eq!(eni["is_primary"], json!(true));
+    assert_eq!(eni["instance_id"], json!("i-1"));
+    assert_eq!(eni["private_ips"][0]["address"], json!("10.0.1.10"));
+    assert_eq!(eni["security_group_ids"], json!(["sg-1"]));
+    assert_eq!(eni["rules_state"]["state"], json!("not_applicable"));
+
+    let peering = &payload["assets"]["VPC_PEERING"][0];
+    assert_eq!(peering["peer_vpc_id"], json!("vpc-2"));
+    assert_eq!(peering["peer_account_id"], json!("1234567891"));
+    assert_eq!(peering["vpc_account_id"], json!("1234567890"));
+    assert_eq!(peering["status"], json!("Activated"));
+
+    let ccn = &payload["assets"]["CLOUD_NETWORK"][0];
+    assert_eq!(ccn["account_id"], json!("1234567890"));
+    let attachment = &ccn["attachments"][0];
+    assert_eq!(attachment["identity_key"], json!("cen-1:vpc:vpc-2"));
+    assert_eq!(attachment["instance_type"], json!("vpc"));
+    assert_eq!(attachment["reported_instance_type"], json!("VPC"));
+    assert_eq!(ccn["rules_state"]["state"], json!("not_collected"));
+
+    let sg = &payload["assets"]["SECURITY_GROUP"][0];
+    assert_eq!(sg["resource_group_id"], json!("rg-1"));
+    assert_eq!(sg["rules_state"]["parts"]["egress"], json!("not_collected"));
+
+    let nat = &payload["assets"]["NAT_GATEWAY"][0];
+    assert_eq!(nat["spec"], json!("Small"));
+    assert_eq!(nat["rules_state"]["parts"]["dnat"], json!("not_collected"));
+
+    let acl = &payload["assets"]["NETWORK_ACL"][0];
+    assert_eq!(acl["subnet_ids"], json!(["vsw-1"]));
+    assert_eq!(acl["rules_state"]["state"], json!("not_collected"));
 
     let hosts = payload["assets"]["CLOUD_HOST"].as_array().unwrap();
     assert_eq!(hosts.len(), 3);
@@ -577,27 +750,30 @@ async fn inventory_group_end_to_end() {
         "50",
         "VSwitch 接口上限是 50"
     );
+    assert_eq!(page_size("DescribeNetworkInterfaces"), "100");
+    assert_eq!(
+        page_size("DescribeVpcPeerConnections"),
+        "50",
+        "对等连接接口上限是 50"
+    );
+    assert_eq!(page_size("DescribeSecurityGroups"), "100");
+    assert_eq!(page_size("DescribeNatGateways"), "50");
+    assert_eq!(page_size("DescribeNetworkAcls"), "50");
+    assert_eq!(page_size("DescribeCens"), "50");
 }
 
 #[tokio::test]
 async fn page_total_mismatch_aborts_and_sends_nothing() {
     let dir = tempfile::tempdir().unwrap();
-    // 云端声称 5 台，只给 2 台：分页没抓完。
+    // 云端声称 5 台却抓不到：所有类型都失败 → Aborted 零帧。
     let handler: Handler = Arc::new(|action: &str, params: &Value| {
-        if action == "DescribeInstances" {
-            let page = params["PageNumber"].as_str().unwrap_or("1");
-            let instances = if page == "1" {
-                json!([instance("i-1"), instance("i-2")])
-            } else {
-                json!([])
-            };
+        if matches!(action, "DescribeRegions" | "GetCallerIdentity") {
+            inventory_handler(action, params)
+        } else {
             json!({
                 "RequestId": "req-broken",
-                "TotalCount": 5,
-                "Instances": {"Instance": instances}
+                "TotalCount": 5
             })
-        } else {
-            inventory_handler(action, params)
         }
     });
     let mock = MockApi::spawn(handler).await;
@@ -620,16 +796,15 @@ async fn page_total_mismatch_aborts_and_sends_nothing() {
             .abort_reason
             .as_deref()
             .unwrap_or_default()
-            .contains("总数不一致"),
+            .contains("所有资产类型"),
         "abort_reason={:?}",
         outcome.report.abort_reason
     );
     assert!(
-        !mock
-            .requests()
+        mock.requests()
             .iter()
             .any(|request| request.action == "DescribeEipAddresses"),
-        "第一个工作项失败后不该继续抓后面的类型"
+        "类型级 partial：单类型失败不再中止后续类型抓取"
     );
 }
 
@@ -691,7 +866,7 @@ async fn account_lookup_failure_still_publishes_but_without_an_account_key() {
 
     let frames = sink.frames.lock().unwrap();
     let payload = body_of(&frames[0]);
-    assert_eq!(payload["coverage"]["scope"], json!("account"));
+    assert_eq!(payload["coverage"]["scope"], json!("partial"));
     assert!(
         payload["coverage"].get("account").is_none(),
         "取不到账号就不输出这个键，宁可不退役",
@@ -719,8 +894,12 @@ async fn disabling_a_type_downgrades_coverage_to_partial() {
     let frames = sink.frames.lock().unwrap();
     let payload = body_of(&frames[0]);
     assert_eq!(payload["assets"]["EIP"], json!([]));
-    assert_eq!(payload["coverage"]["scope"], json!("partial"));
-    assert_eq!(payload["coverage"]["complete"], json!(true));
+    assert_eq!(payload["coverage"]["scope"], json!("account"));
+    assert_eq!(payload["coverage"]["complete"], json!(false));
+    assert_eq!(
+        payload["coverage"]["type_states"]["EIP"]["state"],
+        json!("skipped")
+    );
     assert!(
         mock.requests()
             .iter()

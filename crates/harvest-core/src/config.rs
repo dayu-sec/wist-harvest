@@ -366,6 +366,9 @@ pub struct ServiceSettings {
     /// （保留供诊断），本轮开新 `snap_id` 重新采。
     #[serde(default = "default_max_resume_age_ms")]
     pub max_resume_age_ms: u64,
+    /// 单账号主机数上限（§4.7 规模护栏）。第一梯队默认 1000，`0` 视为配置错误。
+    #[serde(default = "default_max_hosts")]
+    pub max_hosts: u64,
 }
 
 impl Default for ServiceSettings {
@@ -381,8 +384,13 @@ impl Default for ServiceSettings {
             concurrency: default_concurrency(),
             allow_empty: AllowEmpty::default(),
             max_resume_age_ms: default_max_resume_age_ms(),
+            max_hosts: default_max_hosts(),
         }
     }
+}
+
+fn default_max_hosts() -> u64 {
+    1000
 }
 
 fn default_max_resume_age_ms() -> u64 {
@@ -601,6 +609,11 @@ impl ServiceConfig {
         if self.service.page_size == 0 {
             return Err(ConfigError::new("service.page_size 必须 > 0"));
         }
+        if self.service.max_hosts == 0 {
+            return Err(ConfigError::new(
+                "service.max_hosts 必须 > 0（第一梯队没有不设上限模式）",
+            ));
+        }
         if self.service.max_frame_bytes < 1024 {
             return Err(ConfigError::new(
                 "service.max_frame_bytes 太小（< 1KiB），看起来是配置笔误",
@@ -775,6 +788,18 @@ pub struct AssetToggles {
     pub vpc: bool,
     #[serde(default = "yes")]
     pub subnet: bool,
+    #[serde(default = "yes")]
+    pub network_interface: bool,
+    #[serde(default = "yes")]
+    pub vpc_peering: bool,
+    #[serde(default = "yes")]
+    pub cloud_network: bool,
+    #[serde(default = "yes")]
+    pub security_group: bool,
+    #[serde(default = "yes")]
+    pub nat_gateway: bool,
+    #[serde(default = "yes")]
+    pub network_acl: bool,
 }
 
 impl Default for AssetToggles {
@@ -784,6 +809,12 @@ impl Default for AssetToggles {
             eip: true,
             vpc: true,
             subnet: true,
+            network_interface: true,
+            vpc_peering: true,
+            cloud_network: true,
+            security_group: true,
+            nat_gateway: true,
+            network_acl: true,
         }
     }
 }
@@ -934,6 +965,24 @@ impl SourceConfig {
         }
         if self.assets.subnet {
             out.push(AssetType::SubNet);
+        }
+        if self.assets.network_interface {
+            out.push(AssetType::NetworkInterface);
+        }
+        if self.assets.vpc_peering {
+            out.push(AssetType::VpcPeering);
+        }
+        if self.assets.cloud_network {
+            out.push(AssetType::CloudNetwork);
+        }
+        if self.assets.security_group {
+            out.push(AssetType::SecurityGroup);
+        }
+        if self.assets.nat_gateway {
+            out.push(AssetType::NatGateway);
+        }
+        if self.assets.network_acl {
+            out.push(AssetType::NetworkAcl);
         }
         out
     }

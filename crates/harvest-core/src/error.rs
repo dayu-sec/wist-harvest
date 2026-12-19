@@ -26,6 +26,8 @@ pub enum ErrorClass {
     DataFormat,
     /// 数据自身不完整（总数不一致、重复 ID、地域缺失）。
     Integrity,
+    /// 超出支持范围（如单账号主机数超过规模护栅）。
+    Unsupported,
     /// 其他。
     Other,
 }
@@ -49,6 +51,7 @@ impl ErrorClass {
             Self::ResponseTooLarge => "response_too_large",
             Self::DataFormat => "data_format",
             Self::Integrity => "integrity",
+            Self::Unsupported => "unsupported",
             Self::Other => "other",
         }
     }

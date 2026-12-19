@@ -41,6 +41,12 @@ cloud_host = true
 eip = true
 vpc = true
 subnet = true
+network_interface = true
+vpc_peering = true
+cloud_network = true
+security_group = true
+nat_gateway = true
+network_acl = true
 
 # 凭据：只写"从哪读"，永远不写值。
 # 二选一，且只能写一个。file 必须是 0600。

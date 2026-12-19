@@ -11,7 +11,7 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use harvest_core::config::{AllowEmpty, ServiceConfig};
 use harvest_core::error::{ErrorClass, HarvestError};
-use harvest_core::model::{AssetType, CloudHost, Vendor};
+use harvest_core::model::{AssetType, CloudHost, Vendor, Vpc};
 use harvest_core::run::{RunOptions, run_once};
 use harvest_core::scope::Scope;
 use harvest_core::source::{
@@ -25,6 +25,7 @@ use harvest_core::state::RunState;
 struct FakeSource {
     plan: Vec<WorkItem>,
     rows: usize,
+    type_rows: Mutex<std::collections::BTreeMap<AssetType, usize>>,
     fail_on: Mutex<Option<String>>,
     expected_rows: Option<u64>,
     calls: Mutex<Vec<String>>,
@@ -39,6 +40,7 @@ impl FakeSource {
                 .map(|region| WorkItem::new(AssetType::CloudHost, *region, LANE_DEFAULT))
                 .collect(),
             rows: 2,
+            type_rows: Mutex::new(std::collections::BTreeMap::new()),
             fail_on: Mutex::new(None),
             expected_rows: None,
             calls: Mutex::new(Vec::new()),
@@ -50,6 +52,15 @@ impl FakeSource {
     fn add_lane(&mut self, region: &str, lane: &str) {
         self.plan
             .push(WorkItem::new(AssetType::CloudHost, region, lane));
+    }
+
+    fn add_type(&mut self, asset_type: AssetType, region: &str) {
+        self.plan
+            .push(WorkItem::new(asset_type, region, LANE_DEFAULT));
+    }
+
+    fn set_rows_for(&self, asset_type: AssetType, rows: usize) {
+        self.type_rows.lock().unwrap().insert(asset_type, rows);
     }
 
     fn fail_on(&self, key: impl Into<String>) {
@@ -90,38 +101,87 @@ impl Source for FakeSource {
 
     async fn fetch(&self, item: &WorkItem, spool: &mut Spool) -> Result<FetchStat, HarvestError> {
         self.calls.lock().unwrap().push(item.key());
-        if self.fail_on.lock().unwrap().as_deref() == Some(item.key().as_str()) {
+        let should_fail = {
+            let fail_on = self.fail_on.lock().unwrap();
+            matches!(fail_on.as_deref(), Some("*"))
+                || fail_on.as_deref() == Some(item.key().as_str())
+        };
+        if should_fail {
             return Err(
                 HarvestError::new(ErrorClass::ServerError, "模拟云端 5xx（重试后仍失败）")
                     .with_region(&item.region),
             );
         }
 
-        let rows: Vec<CloudHost> = (0..self.rows)
-            .map(|idx| CloudHost {
-                host_id: format!("ins-{}-{}-{idx}", item.region, item.lane),
-                host_name: format!("host-{}-{idx}", item.region),
-                source_asset_id: format!("ins-{}-{}-{idx}", item.region, item.lane),
-                region: item.region.clone(),
-                ..Default::default()
-            })
-            .collect();
-        spool.append_rows(item, &rows)?;
-
-        let total = self.expected_rows.unwrap_or(rows.len() as u64);
-        Ok(FetchStat {
-            rows: rows.len() as u64,
-            pages: 1,
-            completeness: Some(Completeness::Total { total }),
-            expected_rows: Some(total),
-            retries: 0,
-            request_ids: vec![format!("req-{}", item.key())],
-            duration_ms: 1,
-        })
+        let row_count = self
+            .type_rows
+            .lock()
+            .unwrap()
+            .get(&item.asset_type)
+            .copied()
+            .unwrap_or(self.rows);
+        match item.asset_type {
+            AssetType::CloudHost => {
+                let rows: Vec<CloudHost> = (0..row_count)
+                    .map(|idx| CloudHost {
+                        host_id: format!("ins-{}-{}-{idx}", item.region, item.lane),
+                        host_name: format!("host-{}-{idx}", item.region),
+                        source_asset_id: format!("ins-{}-{}-{idx}", item.region, item.lane),
+                        region: item.region.clone(),
+                        ..Default::default()
+                    })
+                    .collect();
+                spool.append_rows(item, &rows)?;
+                let total = self.expected_rows.unwrap_or(rows.len() as u64);
+                Ok(FetchStat {
+                    rows: rows.len() as u64,
+                    pages: 1,
+                    completeness: Some(Completeness::Total { total }),
+                    expected_rows: Some(total),
+                    retries: 0,
+                    request_ids: vec![format!("req-{}", item.key())],
+                    duration_ms: 1,
+                })
+            }
+            AssetType::Vpc => {
+                let rows: Vec<Vpc> = (0..row_count)
+                    .map(|idx| Vpc {
+                        source_asset_id: format!("vpc-{}-{}-{idx}", item.region, item.lane),
+                        asset_name: format!("vpc-{}-{idx}", item.region),
+                        region: item.region.clone(),
+                        ..Default::default()
+                    })
+                    .collect();
+                spool.append_rows(item, &rows)?;
+                let total = self.expected_rows.unwrap_or(rows.len() as u64);
+                Ok(FetchStat {
+                    rows: rows.len() as u64,
+                    pages: 1,
+                    completeness: Some(Completeness::Total { total }),
+                    expected_rows: Some(total),
+                    retries: 0,
+                    request_ids: vec![format!("req-{}", item.key())],
+                    duration_ms: 1,
+                })
+            }
+            other => Err(HarvestError::new(
+                ErrorClass::Other,
+                format!("FakeSource 不支持的类型: {other}"),
+            )),
+        }
     }
 
-    fn verify(&self, manifest: &harvest_core::spool::Manifest) -> Result<(), HarvestError> {
-        harvest_core::integrity::verify_manifest(manifest, &self.allow_empty).map(|_| ())
+    fn verify(
+        &self,
+        manifest: &harvest_core::spool::Manifest,
+    ) -> Result<
+        std::collections::BTreeMap<
+            harvest_core::model::AssetType,
+            harvest_core::integrity::TypeVerification,
+        >,
+        HarvestError,
+    > {
+        harvest_core::integrity::verify_manifest_types(manifest, &self.allow_empty)
     }
 }
 
@@ -191,7 +251,8 @@ async fn aborted_run_sends_zero_frames() {
     let svc = service_config(&dir.path().join("spool"), &dir.path().join("state"));
     let scope = scope();
     let source = FakeSource::new(&["ap-guangzhou", "ap-shanghai"]);
-    source.fail_on("CLOUD_HOST/ap-shanghai.default");
+    // 类型级 partial：单地域失败不再中止整轮；要让整轮 Aborted 必须全部工作项失败。
+    source.fail_on("*");
     let sink = RecordingSink::default();
 
     let outcome = run_once(&svc, &scope, &source, &sink, &RunOptions::default()).await;
@@ -205,7 +266,8 @@ async fn aborted_run_sends_zero_frames() {
     let spool = Spool::open_existing(&dir_path).expect("Aborted 也要保留 manifest");
     assert_eq!(spool.manifest().state, RunState::Aborted);
     let error = spool.manifest().error.as_ref().expect("必须记录失败原因");
-    assert_eq!(error.class, ErrorClass::ServerError);
+    assert_eq!(error.class, ErrorClass::Integrity);
+    assert!(error.message.contains("所有资产类型"), "{}", error.message);
     assert!(error.message.contains("模拟云端"), "{}", error.message);
 }
 
@@ -213,7 +275,13 @@ async fn aborted_run_sends_zero_frames() {
 async fn page_total_mismatch_aborts_with_zero_frames() {
     let dir = tempfile::tempdir().unwrap();
     let svc = service_config(&dir.path().join("spool"), &dir.path().join("state"));
-    let scope = scope();
+    let scope = Scope::new(
+        "tencent-cloud-prod",
+        "inventory",
+        "prod",
+        Vendor::TencentCloud,
+        vec!["ap-guangzhou".into()],
+    );
     let mut source = FakeSource::new(&["ap-guangzhou"]);
     source.rows = 2;
     // 云端说 3 条，实收 2 条 —— 分页没抓完，绝不能当成"只有 2 台"发出去。
@@ -240,33 +308,52 @@ async fn resume_skips_completed_items() {
     let svc = service_config(&dir.path().join("spool"), &dir.path().join("state"));
     let scope = scope();
     let source = FakeSource::new(&["ap-guangzhou", "ap-shanghai"]);
-    source.fail_on("CLOUD_HOST/ap-shanghai.default");
     let sink = RecordingSink::default();
 
-    let first = run_once(&svc, &scope, &source, &sink, &RunOptions::default()).await;
-    assert_eq!(first.state, RunState::Aborted);
+    // 手工造一份「第一个工作项完成、第二个未完成」的 spool（模拟抓取中途进程崩溃）。
+    let plan = source.plan();
+    let snap_id = "resume-manual-snap";
+    let mut spool =
+        Spool::create(&svc.service.spool_dir, &scope, snap_id, &plan).expect("建 spool");
+    let first_item = &plan[0];
+    spool.begin_item(first_item).unwrap();
+    spool
+        .append_rows(
+            first_item,
+            &[CloudHost {
+                host_id: "ins-ag-0".into(),
+                host_name: "host-ag".into(),
+                source_asset_id: "ins-ag-0".into(),
+                region: "ap-guangzhou".into(),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+    spool
+        .finish_item(
+            first_item,
+            &FetchStat {
+                rows: 1,
+                pages: 1,
+                completeness: Some(Completeness::Total { total: 1 }),
+                expected_rows: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    spool.set_state(RunState::Spooled);
+    spool.save().unwrap();
+    drop(spool);
+
+    let outcome = run_once(&svc, &scope, &source, &sink, &RunOptions::default()).await;
+
+    assert_eq!(outcome.state, RunState::Done, "{:?}", outcome.report.errors);
+    assert!(outcome.report.resumed, "应续跑同一 spool");
+    assert_eq!(outcome.snap_id, snap_id, "续跑沿用同一 snap_id");
     assert_eq!(
         source.calls(),
-        vec![
-            "CLOUD_HOST/ap-guangzhou.default",
-            "CLOUD_HOST/ap-shanghai.default"
-        ]
-    );
-
-    source.clear_failures();
-    let second = run_once(&svc, &scope, &source, &sink, &RunOptions::default()).await;
-
-    assert_eq!(second.state, RunState::Done);
-    assert!(second.report.resumed, "第二轮应续跑同一 spool");
-    assert_eq!(second.snap_id, first.snap_id, "续跑沿用同一 snap_id");
-    assert_eq!(
-        source.calls(),
-        vec![
-            "CLOUD_HOST/ap-guangzhou.default",
-            "CLOUD_HOST/ap-shanghai.default",
-            // 只有失败的那项被重抓
-            "CLOUD_HOST/ap-shanghai.default",
-        ]
+        vec!["CLOUD_HOST/ap-shanghai.default"],
+        "只有未完成的工作项被重抓"
     );
     assert_eq!(sink.frames().len(), 1);
 }
@@ -349,7 +436,7 @@ async fn plan_change_abandons_the_old_spool_instead_of_deadlocking() {
     let svc = service_config(&dir.path().join("spool"), &dir.path().join("state"));
     let scope = scope();
     let mut source = FakeSource::new(&["ap-guangzhou", "ap-shanghai"]);
-    source.fail_on("CLOUD_HOST/ap-shanghai.default");
+    source.fail_on("*");
     let sink = RecordingSink::default();
 
     let first = run_once(&svc, &scope, &source, &sink, &RunOptions::default()).await;
@@ -434,8 +521,9 @@ async fn an_expired_spool_is_abandoned_instead_of_resumed_forever() {
         "max_resume_age_ms = 1",
     );
     let scope = scope();
+    // 模拟「多轮完整快照后 spool 过期」：先让所有工作项失败得到 Aborted spool。
     let source = FakeSource::new(&["ap-guangzhou", "ap-shanghai"]);
-    source.fail_on("CLOUD_HOST/ap-shanghai.default");
+    source.fail_on("*");
     let sink = RecordingSink::default();
 
     let first = run_once(&svc, &scope, &source, &sink, &RunOptions::default()).await;
@@ -483,4 +571,164 @@ async fn an_empty_type_needs_an_explicit_allowance() {
         payload["stats"]["CLOUD_HOST"]["total"],
         serde_json::json!(0)
     );
+}
+
+#[tokio::test]
+async fn partial_type_publishes_completed_items_and_marks_type_partial() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = service_config(&dir.path().join("spool"), &dir.path().join("state"));
+    let source = FakeSource::new(&["ap-guangzhou", "ap-shanghai"]);
+    let scope = source.scope();
+    source.fail_on("CLOUD_HOST/ap-shanghai.default");
+    let sink = RecordingSink::default();
+
+    let outcome = run_once(&svc, &scope, &source, &sink, &RunOptions::fresh()).await;
+    assert_eq!(outcome.state, RunState::Done, "{:?}", outcome.report.errors);
+    assert_eq!(sink.frames().len(), 1, "单地域失败不应拖垮整份快照");
+    let payload = wire_body(&sink.frames()[0].bytes);
+    assert_eq!(payload["coverage"]["complete"], serde_json::json!(false));
+    assert_eq!(
+        payload["coverage"]["type_states"]["CLOUD_HOST"]["state"],
+        serde_json::json!("partial")
+    );
+    assert_eq!(
+        payload["assets"]["CLOUD_HOST"].as_array().unwrap().len(),
+        2,
+        "只发布成功地域的行"
+    );
+}
+
+#[tokio::test]
+async fn empty_type_failure_does_not_drag_down_other_types() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = service_config(&dir.path().join("spool"), &dir.path().join("state"));
+    let mut source = FakeSource::new(&["ap-guangzhou"]);
+    source.add_type(AssetType::Vpc, "ap-guangzhou");
+    source.set_rows_for(AssetType::CloudHost, 0);
+    source.set_rows_for(AssetType::Vpc, 2);
+    source.allow_empty = AllowEmpty::Types(vec![AssetType::Vpc]);
+    let scope = source.scope();
+    let sink = RecordingSink::default();
+
+    let outcome = run_once(&svc, &scope, &source, &sink, &RunOptions::fresh()).await;
+    assert_eq!(outcome.state, RunState::Done, "{:?}", outcome.report.errors);
+    assert_eq!(sink.frames().len(), 1);
+    let payload = wire_body(&sink.frames()[0].bytes);
+    assert_eq!(
+        payload["coverage"]["type_states"]["CLOUD_HOST"]["state"],
+        serde_json::json!("failed")
+    );
+    assert_eq!(
+        payload["coverage"]["type_states"]["CLOUD_HOST"]["error_class"],
+        serde_json::json!("integrity")
+    );
+    assert_eq!(
+        payload["coverage"]["type_states"]["VPC"]["state"],
+        serde_json::json!("complete")
+    );
+    assert_eq!(payload["assets"]["CLOUD_HOST"], serde_json::json!([]));
+    assert_eq!(payload["assets"]["VPC"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn host_limit_accepts_999_and_1000_and_rejects_1001() {
+    for count in [999usize, 1000usize] {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = service_config(&dir.path().join("spool"), &dir.path().join("state"));
+        assert_eq!(svc.service.max_hosts, 1000, "默认上限应为 1000");
+        let mut source = FakeSource::new(&["ap-guangzhou"]);
+        source.rows = count;
+        let scope = source.scope();
+        let sink = RecordingSink::default();
+        let outcome = run_once(&svc, &scope, &source, &sink, &RunOptions::fresh()).await;
+        assert_eq!(
+            outcome.state,
+            RunState::Done,
+            "{count} 台应正常发布: {:?}",
+            outcome.report.errors
+        );
+        assert_eq!(sink.frames().len(), 1);
+        let payload = wire_body(&sink.frames()[0].bytes);
+        assert_eq!(
+            payload["assets"]["CLOUD_HOST"].as_array().unwrap().len(),
+            count
+        );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let svc = service_config(&dir.path().join("spool"), &dir.path().join("state"));
+    let mut source = FakeSource::new(&["ap-guangzhou"]);
+    source.rows = 1001;
+    let scope = source.scope();
+    let sink = RecordingSink::default();
+    let outcome = run_once(&svc, &scope, &source, &sink, &RunOptions::fresh()).await;
+    assert_eq!(outcome.state, RunState::Aborted);
+    assert!(!outcome.published);
+    assert_eq!(sink.frames().len(), 0, "超限必须零帧");
+    let reason = outcome.report.abort_reason.unwrap_or_default();
+    assert!(reason.contains("1001"), "{reason}");
+    assert!(reason.contains("1000"), "{reason}");
+    assert!(reason.contains("超过第一梯队上限"), "{reason}");
+    assert!(
+        outcome
+            .report
+            .errors
+            .iter()
+            .any(|entry| entry.class == "unsupported"),
+        "{:?}",
+        outcome.report.errors
+    );
+}
+
+#[tokio::test]
+async fn resume_spool_over_host_limit_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = service_config_with(
+        &dir.path().join("spool"),
+        &dir.path().join("state"),
+        "max_hosts = 2",
+    );
+    let source = FakeSource::new(&["ap-guangzhou"]);
+    let scope = source.scope();
+    let plan = source.plan();
+    let snap_id = "over-limit-resume";
+    let mut spool =
+        Spool::create(&svc.service.spool_dir, &scope, snap_id, &plan).expect("建 spool");
+    let item = &plan[0];
+    spool.begin_item(item).unwrap();
+    let rows: Vec<CloudHost> = (0..3)
+        .map(|idx| CloudHost {
+            host_id: format!("ins-{idx}"),
+            host_name: format!("host-{idx}"),
+            source_asset_id: format!("ins-{idx}"),
+            region: "ap-guangzhou".into(),
+            ..Default::default()
+        })
+        .collect();
+    spool.append_rows(item, &rows).unwrap();
+    spool
+        .finish_item(
+            item,
+            &FetchStat {
+                rows: 3,
+                pages: 1,
+                completeness: Some(Completeness::Total { total: 3 }),
+                expected_rows: Some(3),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    spool.set_state(RunState::Spooled);
+    spool.save().unwrap();
+    drop(spool);
+
+    let sink = RecordingSink::default();
+    let outcome = run_once(&svc, &scope, &source, &sink, &RunOptions::default()).await;
+    assert_eq!(outcome.state, RunState::Aborted);
+    assert_eq!(sink.frames().len(), 0, "续跑超限也必须零帧");
+    assert!(outcome.report.resumed, "应尝试续跑旧 spool");
+    let reason = outcome.report.abort_reason.unwrap_or_default();
+    assert!(reason.contains("3"), "{reason}");
+    assert!(reason.contains("2"), "{reason}");
+    assert!(reason.contains("超过第一梯队上限"), "{reason}");
 }

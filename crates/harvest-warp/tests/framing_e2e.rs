@@ -235,12 +235,20 @@ impl Source for FailingSource {
         })
     }
 
-    fn verify(&self, manifest: &Manifest) -> Result<(), HarvestError> {
-        harvest_core::integrity::verify_manifest(
+    fn verify(
+        &self,
+        manifest: &Manifest,
+    ) -> Result<
+        std::collections::BTreeMap<
+            harvest_core::model::AssetType,
+            harvest_core::integrity::TypeVerification,
+        >,
+        HarvestError,
+    > {
+        harvest_core::integrity::verify_manifest_types(
             manifest,
             &harvest_core::config::AllowEmpty::All(false),
         )
-        .map(|_| ())
     }
 }
 
@@ -278,13 +286,14 @@ async fn aborted_run_sends_zero_frames_over_the_wire() {
         "inventory",
         "prod",
         Vendor::TencentCloud,
-        vec!["ap-guangzhou".into(), "ap-shanghai".into()],
+        vec!["ap-shanghai".into()],
     );
     let source = FailingSource {
-        plan: vec![
-            WorkItem::new(AssetType::CloudHost, "ap-guangzhou", LANE_DEFAULT),
-            WorkItem::new(AssetType::CloudHost, "ap-shanghai", LANE_DEFAULT),
-        ],
+        plan: vec![WorkItem::new(
+            AssetType::CloudHost,
+            "ap-shanghai",
+            LANE_DEFAULT,
+        )],
     };
 
     let outcome = run_once(&svc, &scope, &source, &sink, &RunOptions::default()).await;

@@ -69,7 +69,12 @@ pub fn inner_items<'a>(
     outer: &str,
     inner: &str,
 ) -> Option<Vec<&'a Value>> {
-    let value = obj.get(outer)?.as_object()?.get(inner)?;
+    let value = match obj.get(outer)? {
+        // 部分接口直接返回数组，或把外层和内层合并成一层。
+        Value::Array(items) => return Some(items.iter().collect()),
+        Value::Object(wrapper) => wrapper.get(inner)?,
+        _ => return None,
+    };
     match value {
         Value::Array(items) => Some(items.iter().collect()),
         Value::Null => None,

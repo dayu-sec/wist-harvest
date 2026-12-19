@@ -9,6 +9,7 @@
 
 pub mod billing;
 pub mod eip;
+pub mod first_tier;
 pub mod instance;
 pub mod network;
 
@@ -32,6 +33,8 @@ pub struct PageSpec {
     pub inner_key: &'static str,
     /// 该接口允许的最大 `PageSize`。
     pub max_page_size: u64,
+    /// 额外请求参数（如 CBN 关联实例的 `CenId`）。
+    pub extra_params: Vec<(String, String)>,
 }
 
 /// 归一一个地域时需要的上下文。
@@ -39,6 +42,8 @@ pub struct PageSpec {
 pub struct MapContext<'a> {
     pub region: &'a str,
     pub region_name: &'a str,
+    /// 当前运行账号的原始 AccountId（不带 `aliyun:` 前缀）。未解析到账号时为空串。
+    pub account_id: &'a str,
 }
 
 /// 阿里云的分页：`PageNumber` + `PageSize` + `TotalCount`。
@@ -72,15 +77,23 @@ where
         };
 
         let page_size = self.page_size.min(self.spec.max_page_size).max(1);
-        let params = [
-            ("RegionId", self.region.to_string()),
-            ("PageNumber", page.to_string()),
-            ("PageSize", page_size.to_string()),
-        ];
+        let mut params: Vec<(&str, String)> = Vec::new();
+        if self.region != "global" {
+            params.push(("RegionId", self.region.to_string()));
+        }
+        params.push(("PageNumber", page.to_string()));
+        params.push(("PageSize", page_size.to_string()));
+        for (key, value) in &self.spec.extra_params {
+            params.push((key.as_str(), value.clone()));
+        }
 
         let outcome = self
             .client
-            .call(&self.spec.action, Some(self.region), &params)
+            .call(
+                &self.spec.action,
+                (self.region != "global").then_some(self.region),
+                &params,
+            )
             .await
             .map_err(|err| err.with_region(self.region))?;
 

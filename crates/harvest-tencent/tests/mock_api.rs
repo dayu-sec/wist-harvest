@@ -256,6 +256,91 @@ fn inventory_handler(action: &str, body: &Value) -> Value {
             }],
             "RequestId": "req-acls"
         }),
+        "DescribeNetworkInterfaces" => json!({
+            "TotalCount": 1,
+            "NetworkInterfaceSet": [{
+                "NetworkInterfaceId": "eni-1",
+                "NetworkInterfaceName": "primary-eni",
+                "VpcId": "vpc-1",
+                "SubnetId": "subnet-1",
+                "Zone": "ap-guangzhou-6",
+                "MacAddress": "00:11:22:33:44:55",
+                "Primary": true,
+                "State": "AVAILABLE",
+                "CreatedTime": "2026-10-01 10:00:00",
+                "Attachment": {"InstanceId": "ins-1"},
+                "PrivateIpAddressSet": [{"PrivateIpAddress": "10.0.1.10", "Primary": true, "PublicIpAddress": "203.0.113.10"}],
+                "GroupSet": ["sg-1"],
+                "TagSet": []
+            }],
+            "RequestId": "req-enis"
+        }),
+        "DescribeVpcPeeringConnections" => json!({
+            "TotalCount": 1,
+            "PeeringConnectionSet": [{
+                "PeeringConnectionId": "pcx-1",
+                "PeeringConnectionName": "peer-a",
+                "VpcId": "vpc-1",
+                "PeerVpcId": "vpc-2",
+                "PeerUin": "1300000001",
+                "PeerRegion": "ap-shanghai",
+                "State": "ACTIVE",
+                "Bandwidth": 100,
+                "CreatedTime": "2026-10-01 10:00:00"
+            }],
+            "RequestId": "req-peering"
+        }),
+        "DescribeCcns" => json!({
+            "TotalCount": 1,
+            "CcnSet": [{
+                "CcnId": "ccn-1",
+                "CcnName": "global-ccn",
+                "State": "AVAILABLE",
+                "CreateTime": "2026-10-01 10:00:00"
+            }],
+            "RequestId": "req-ccns"
+        }),
+        "DescribeCcnAttachedInstances" => json!({
+            "TotalCount": 1,
+            "InstanceSet": [{
+                "InstanceId": "vpc-2",
+                "InstanceType": "VPC",
+                "InstanceName": "peer-vpc",
+                "InstanceRegion": "ap-shanghai",
+                "State": "ATTACHED",
+                "AttachedTime": "2026-10-01 10:00:00"
+            }],
+            "RequestId": "req-ccn-attachments"
+        }),
+        "DescribeSecurityGroups" => json!({
+            "TotalCount": 1,
+            "SecurityGroupSet": [{
+                "SecurityGroupId": "sg-1",
+                "SecurityGroupName": "web-sg",
+                "SecurityGroupDesc": "web",
+                "ProjectId": "0",
+                "CreatedTime": "2026-10-01 10:00:00",
+                "TagSet": []
+            }],
+            "RequestId": "req-sgs"
+        }),
+        "DescribeNatGateways" => json!({
+            "TotalCount": 1,
+            "NatGatewaySet": [{
+                "NatGatewayId": "nat-1",
+                "NatGatewayName": "egress-nat",
+                "VpcId": "vpc-1",
+                "Zone": "ap-guangzhou-6",
+                "NatType": "NORMAL",
+                "State": "AVAILABLE",
+                "Spec": "Small",
+                "Bandwidth": 100,
+                "PublicIpAddressSet": ["203.0.113.20"],
+                "CreatedTime": "2026-10-01 10:00:00",
+                "TagSet": []
+            }],
+            "RequestId": "req-nats"
+        }),
         "DescribeProjects" => json!({
             "TotalCount": 0,
             "Projects": [],
@@ -493,6 +578,79 @@ async fn inventory_group_end_to_end() {
         "DescribeSubnets 没返回 ACL 时用 DescribeNetworkAcls 兜底"
     );
 
+    // 第一梯队网络对象：六类都进快照，字段按归一规范输出。
+    let enis = payload["assets"]["NETWORK_INTERFACE"].as_array().unwrap();
+    assert_eq!(enis.len(), 1);
+    assert_eq!(enis[0]["src_resource_id"], json!("eni-1"));
+    assert_eq!(enis[0]["vpc_id"], json!("vpc-1"));
+    assert_eq!(enis[0]["subnet_id"], json!("subnet-1"));
+    assert_eq!(enis[0]["instance_id"], json!("ins-1"));
+    assert_eq!(enis[0]["is_primary"], json!(true));
+    assert_eq!(
+        enis[0]["private_ips"][0]["public_ip_address"],
+        json!("203.0.113.10")
+    );
+    assert_eq!(enis[0]["security_group_ids"], json!(["sg-1"]));
+    assert_eq!(enis[0]["rules_state"]["state"], json!("not_applicable"));
+
+    let peerings = payload["assets"]["VPC_PEERING"].as_array().unwrap();
+    assert_eq!(peerings.len(), 1);
+    assert_eq!(peerings[0]["peer_vpc_id"], json!("vpc-2"));
+    assert_eq!(peerings[0]["peer_account_id"], json!("1300000001"));
+    assert_eq!(peerings[0]["vpc_account_id"], json!("1300000000"));
+    assert_eq!(peerings[0]["status"], json!("ACTIVE"));
+
+    let ccns = payload["assets"]["CLOUD_NETWORK"].as_array().unwrap();
+    assert_eq!(ccns.len(), 1);
+    assert_eq!(ccns[0]["account_id"], json!("1300000000"));
+    let attachments = ccns[0]["attachments"].as_array().unwrap();
+    assert_eq!(attachments.len(), 1);
+    assert_eq!(attachments[0]["identity_key"], json!("ccn-1:vpc:vpc-2"));
+    assert_eq!(attachments[0]["instance_type"], json!("vpc"));
+    assert_eq!(attachments[0]["reported_instance_type"], json!("VPC"));
+    assert_eq!(
+        ccns[0]["rules_state"]["parts"]["routes"],
+        json!("not_collected")
+    );
+
+    let sgs = payload["assets"]["SECURITY_GROUP"].as_array().unwrap();
+    assert_eq!(sgs.len(), 1);
+    assert_eq!(sgs[0]["resource_group_id"], json!("0"));
+    assert_eq!(sgs[0]["rules_state"]["state"], json!("not_collected"));
+    assert_eq!(
+        sgs[0]["rules_state"]["parts"]["ingress"],
+        json!("not_collected")
+    );
+
+    let nats = payload["assets"]["NAT_GATEWAY"].as_array().unwrap();
+    assert_eq!(nats.len(), 1);
+    assert_eq!(nats[0]["public_ip_addresses"], json!(["203.0.113.20"]));
+    assert_eq!(nats[0]["spec"], json!("Small"));
+    assert_eq!(
+        nats[0]["rules_state"]["parts"]["snat"],
+        json!("not_collected")
+    );
+
+    let acls = payload["assets"]["NETWORK_ACL"].as_array().unwrap();
+    assert_eq!(acls.len(), 1);
+    assert_eq!(acls[0]["src_resource_id"], json!("acl-fallback"));
+    assert_eq!(acls[0]["subnet_ids"], json!(["subnet-1", "subnet-2"]));
+
+    for asset_type in [
+        "NETWORK_INTERFACE",
+        "VPC_PEERING",
+        "CLOUD_NETWORK",
+        "SECURITY_GROUP",
+        "NAT_GATEWAY",
+        "NETWORK_ACL",
+    ] {
+        assert_eq!(
+            payload["coverage"]["type_states"][asset_type]["state"],
+            json!("complete"),
+            "{asset_type} 应为 complete"
+        );
+    }
+
     // 四个类型都进 stats，且 CLOUD_HOST 带地域分布。
     assert_eq!(payload["stats"]["CLOUD_HOST"]["total"], json!(3));
     assert_eq!(
@@ -554,23 +712,18 @@ async fn inventory_group_end_to_end() {
 #[tokio::test]
 async fn page_total_mismatch_aborts_and_sends_nothing() {
     let dir = tempfile::tempdir().unwrap();
-    // 云端声称 5 台，只给 2 台：分页没抓完。
+    // 云端声称 5 台却抓不到：所有类型都失败 → Aborted 零帧。
     let handler: Handler = Arc::new(|action: &str, body: &Value| {
-        if action == "DescribeInstances" {
-            // 第一页给 2 条，之后给空页：模拟“分页提前结束”而云端总数仍是 5。
-            let offset = body["Offset"].as_u64().unwrap_or(0);
-            let set = if offset == 0 {
-                json!([instance("ins-1"), instance("ins-2")])
-            } else {
-                json!([])
-            };
+        if matches!(
+            action,
+            "DescribeRegions" | "GetCallerIdentity" | "DescribeProjects"
+        ) {
+            inventory_handler(action, body)
+        } else {
             json!({
                 "TotalCount": 5,
-                "InstanceSet": set,
                 "RequestId": "req-broken"
             })
-        } else {
-            inventory_handler(action, body)
         }
     });
     let mock = MockApi::spawn(handler).await;
@@ -593,16 +746,15 @@ async fn page_total_mismatch_aborts_and_sends_nothing() {
             .abort_reason
             .as_deref()
             .unwrap_or_default()
-            .contains("分页总数不一致"),
+            .contains("所有资产类型"),
         "abort_reason={:?}",
         outcome.report.abort_reason
     );
     assert!(
-        !mock
-            .requests()
+        mock.requests()
             .iter()
             .any(|r| r.action == "DescribeAddresses"),
-        "第一个工作项失败后不该继续抓后面的类型"
+        "类型级 partial：单类型失败不再中止后续类型抓取"
     );
 }
 
@@ -690,13 +842,13 @@ async fn disabling_a_type_downgrades_coverage_to_partial() {
     assert_eq!(payload["assets"]["EIP"], json!([]));
     assert_eq!(
         payload["coverage"]["scope"],
-        json!("partial"),
-        "少一类就不能声明账号级全集，否则空数组会被当成退役证据"
+        json!("account"),
+        "类型开关不再降级 scope，由 type_states 逐类型门控"
     );
+    assert_eq!(payload["coverage"]["complete"], json!(false));
     assert_eq!(
-        payload["coverage"]["complete"],
-        json!(true),
-        "采集器自身的完整性校验仍然通过"
+        payload["coverage"]["type_states"]["EIP"]["state"],
+        json!("skipped")
     );
     assert!(
         mock.requests()
@@ -737,7 +889,7 @@ async fn account_lookup_failure_still_publishes_but_without_an_account_key() {
 
     let frames = sink.frames.lock().unwrap();
     let payload = body_of(&frames[0]);
-    assert_eq!(payload["coverage"]["scope"], json!("account"));
+    assert_eq!(payload["coverage"]["scope"], json!("partial"));
     assert!(
         payload["coverage"].get("account").is_none(),
         "取不到账号就不输出这个键，宁可不退役",
@@ -885,5 +1037,9 @@ async fn network_acl_pages_are_merged_into_the_subnet_acl_map() {
         .filter(|r| r.action == "DescribeNetworkAcls")
         .map(|r| r.body["Offset"].as_u64().unwrap())
         .collect();
-    assert_eq!(offsets, vec![0, 1], "第二页要按实际返回条数推进 Offset");
+    assert_eq!(
+        offsets,
+        vec![0, 1, 0, 1],
+        "子网兜底与 NETWORK_ACL 采集各自翻两页，第二页按实际返回条数推进 Offset"
+    );
 }

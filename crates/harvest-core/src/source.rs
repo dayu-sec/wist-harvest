@@ -94,8 +94,18 @@ pub trait Source: Send + Sync {
     /// 抓一个工作项，边抓边写 spool（有界内存）。
     async fn fetch(&self, item: &WorkItem, spool: &mut Spool) -> Result<FetchStat, HarvestError>;
 
-    /// 完整性判定。不通过即 `Aborted`，一帧不发。
-    fn verify(&self, manifest: &Manifest) -> Result<(), HarvestError>;
+    /// 完整性判定（按类型聚合，类型级 partial 成功）。
+    /// 全局结构错误（空 manifest、地域不齐）仍返回 `Err` → `Aborted` 零帧。
+    fn verify(
+        &self,
+        manifest: &Manifest,
+    ) -> Result<BTreeMap<AssetType, crate::integrity::TypeVerification>, HarvestError>;
+
+    /// 本云厂商支持的资产类型集合。未计划的受支持类型会被标记为 `skipped`；
+    /// 不在集合里的类型不出现在 `coverage.type_states` 中（例如 AWS 暂不提供的类型）。
+    fn supported_types(&self) -> Vec<AssetType> {
+        AssetType::ALL.to_vec()
+    }
 
     /// 本帧的覆盖范围声明（`complete` 由运行器在 [`Source::verify`] 通过后置真）。
     ///

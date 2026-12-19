@@ -6,14 +6,16 @@
 ## 0. 快速清单
 
 1. 建一个 RAM 用户，**只开 OpenAPI 调用访问**，不要控制台登录；
-2. 挂 `AliyunECSReadOnlyAccess` + `AliyunVPCReadOnlyAccess` + `AliyunBSSReadOnlyAccess`；
-3. **建完立刻核对**：`aliyun ram ListPoliciesForUser --UserName <u>` 必须看到三条（新账号默认**零策略**）；
+2. 挂 `AliyunECSReadOnlyAccess` + `AliyunVPCReadOnlyAccess` + `AliyunBSSReadOnlyAccess`；采云企业网（CEN）时再加 `AliyunCBNReadOnlyAccess`（控制台没有该策略就用 §3.3 自定义策略里的 `cbn:*` 两条）；
+3. **建完立刻核对**：`aliyun ram ListPoliciesForUser --UserName <u>` 必须看到上述策略（新账号默认**零策略**）；
 4. 把 AccessKey 写进 `.wist/sec-value.yml` 的 `ali_secretid` / `ali_secretkey`；
 5. 数据源写 `vendor = "ALIYUN"`、`source_code = "aliyun-prod"`；
 6. 用 `aliyun ecs DescribeInstances` 和 `wist-harvest once` 各验一次。
 
-> **权限不足不会让容器起不来**：`harvest` 照样启动并保持 healthy，代价是每一轮采集都
-> `Aborted`（零帧）。所以「容器 healthy」**不能**当作「权限没问题」，必须按 §5 逐条验接口。
+> **权限不足不会让容器起不来**：`harvest` 照样启动并保持 healthy。缺少某一类资产的
+> 权限时，该类进入 `coverage.type_states`（`state = "failed"`、`error_class = "permission_denied"`），
+> 其余类型仍会正常发布；只有**所有类型都失败/未采集**的轮次才 `Aborted`（零帧）。
+> 所以「容器 healthy」或「部分资产有数据」**不能**当作「权限没问题」，必须按 §5 逐条验接口。
 
 ## 1. 采集器实际调用哪些接口
 
@@ -26,7 +28,18 @@
 | `EIP` | `vpc.DescribeEipAddresses` | `vpc:DescribeEipAddresses` |
 | `VPC` | `vpc.DescribeVpcs` | `vpc:DescribeVpcs` |
 | `SUB_NET` | `vpc.DescribeVSwitches` | `vpc:DescribeVSwitches` |
+| `NETWORK_INTERFACE` | `vpc.DescribeNetworkInterfaces` | `vpc:DescribeNetworkInterfaces` |
+| `VPC_PEERING` | `vpc.DescribeVpcPeerConnections` | `vpc:DescribeVpcPeerConnections` |
+| `CLOUD_NETWORK` | `cbn.DescribeCens` + `cbn.DescribeCenAttachedChildInstances` | `cbn:DescribeCens`、`cbn:DescribeCenAttachedChildInstances` |
+| `SECURITY_GROUP` | `ecs.DescribeSecurityGroups` | `ecs:DescribeSecurityGroups` |
+| `NAT_GATEWAY` | `vpc.DescribeNatGateways` | `vpc:DescribeNatGateways` |
+| `NETWORK_ACL` | `vpc.DescribeNetworkAcls` | `vpc:DescribeNetworkAcls` |
 | 账号身份（覆盖范围 / 退役判定） | `sts.GetCallerIdentity` | 不需要授权 |
+
+> `CLOUD_NETWORK`（CEN）是账号级全局资源：采集器在 `region = "global"` 工作项里每轮
+> 调用一次，不传 `RegionId`；每个 CEN 再分页拉取关联子实例。`SECURITY_GROUP` /
+> `NAT_GATEWAY` / `NETWORK_ACL` 本轮只采对象与绑定/关联，规则明细后置
+> （`rules_state = not_collected`），不需要规则查询接口的权限。
 
 成本链路（`cost` 子命令 / `run --cost` 常驻循环；走数据面，帧标记 ` CBILL: `）：
 
@@ -84,8 +97,9 @@ aliyun ram ListAccessKeys --UserName harvest-readonly-<site>
 
 | 策略 | 覆盖 |
 | --- | --- |
-| `AliyunECSReadOnlyAccess` | ECS 实例、地域 |
-| `AliyunVPCReadOnlyAccess` | EIP / VPC / 交换机 |
+| `AliyunECSReadOnlyAccess` | ECS 实例、地域、安全组 |
+| `AliyunVPCReadOnlyAccess` | EIP / VPC / 交换机 / ENI / 对等连接 / NAT 网关 / 网络 ACL |
+| `AliyunCBNReadOnlyAccess` | 云企业网 CEN（`cbn:DescribeCens` / `cbn:DescribeCenAttachedChildInstances`；若控制台无此策略，用 §3.3 自定义策略里的 `cbn:*` 两条） |
 | `AliyunBSSReadOnlyAccess` | 账单（只有 `cost` 需要） |
 
 ```bash
@@ -93,13 +107,16 @@ aliyun ram AttachPolicyToUser --PolicyType System \
   --PolicyName AliyunECSReadOnlyAccess --UserName harvest-readonly-<site>
 aliyun ram AttachPolicyToUser --PolicyType System \
   --PolicyName AliyunVPCReadOnlyAccess --UserName harvest-readonly-<site>
+# 采集 CEN 时才需要（控制台没有该系统策略则跳过，改用自定义策略）
+aliyun ram AttachPolicyToUser --PolicyType System \
+  --PolicyName AliyunCBNReadOnlyAccess --UserName harvest-readonly-<site>
 aliyun ram AttachPolicyToUser --PolicyType System \
   --PolicyName AliyunBSSReadOnlyAccess --UserName harvest-readonly-<site>
 ```
 
 ### 3.3 自定义最小权限（推荐）
 
-只授采集器真正调用的 5 个资产接口：
+只授采集器真正调用的资产接口（共 12 个 action）：
 
 ```json
 {
@@ -110,9 +127,16 @@ aliyun ram AttachPolicyToUser --PolicyType System \
       "Action": [
         "ecs:DescribeRegions",
         "ecs:DescribeInstances",
+        "ecs:DescribeSecurityGroups",
         "vpc:DescribeEipAddresses",
         "vpc:DescribeVpcs",
-        "vpc:DescribeVSwitches"
+        "vpc:DescribeVSwitches",
+        "vpc:DescribeNetworkInterfaces",
+        "vpc:DescribeVpcPeerConnections",
+        "vpc:DescribeNatGateways",
+        "vpc:DescribeNetworkAcls",
+        "cbn:DescribeCens",
+        "cbn:DescribeCenAttachedChildInstances"
       ],
       "Resource": "*"
     }
@@ -153,6 +177,8 @@ aliyun ram AttachPolicyToUser --PolicyType System \
 - **不要用地域条件去卡权限**：`acs:RequestedRegion` 不是所有 ECS/VPC 接口都生效。
   地域边界请写在数据源的 `regions` 里；如果确实用了地域条件，`regions` 必须限制在
   允许的集合内，否则 `regions = "auto"` 会打到被拒的地域并以 `Forbidden.RAM` 中止整轮。
+- `cbn:*` 是账号级全局接口，采集器不传地域；**不要**给它们加 `acs:RequestedRegion`
+  条件，否则会被拒。
 
 - 检查 Permission Boundary / 资源目录 SCP 没有额外拦截。
 
@@ -229,9 +255,17 @@ aliyun ecs DescribeRegions
 
 # 资产：各取 1 条，重点看有没有 Forbidden.RAM
 aliyun ecs DescribeInstances --RegionId cn-hangzhou --PageSize 1
+aliyun ecs DescribeSecurityGroups --RegionId cn-hangzhou --PageSize 1
 aliyun vpc DescribeEipAddresses --RegionId cn-hangzhou --PageSize 1
 aliyun vpc DescribeVpcs --RegionId cn-hangzhou --PageSize 1
 aliyun vpc DescribeVSwitches --RegionId cn-hangzhou --PageSize 1
+aliyun vpc DescribeNetworkInterfaces --RegionId cn-hangzhou --PageSize 1
+aliyun vpc DescribeVpcPeerConnections --RegionId cn-hangzhou --PageSize 1
+aliyun vpc DescribeNatGateways --RegionId cn-hangzhou --PageSize 1
+aliyun vpc DescribeNetworkAcls --RegionId cn-hangzhou --PageSize 1
+# CEN 是账号级全局接口；DescribeCenAttachedChildInstances 需要 --CenId
+# aliyun cbn DescribeCens --PageSize 1
+# aliyun cbn DescribeCenAttachedChildInstances --CenId cen-xxx --PageSize 1
 
 # 账单（只有 cost 需要）——月账单看月粒度（一个资源一个月一行）
 aliyun bssopenapi QueryAccountBill --BillingCycle 2026-10 \
@@ -276,22 +310,23 @@ or this API doesn't support RAM. (action=DescribeInstances)
 
 含义：这个 AccessKey 所属的 RAM 用户没有对应 action 权限。
 
-> RAM 权限不足**不会**让容器启动失败：`harvest` 仍然会启动并保持 healthy，只是每一轮采
-> 集会 `Aborted`（零帧，报告里记 `[auth]`）。启动失败优先看 `harvest-bootstrap` 日志
-> （身份 / 网关 / standing），不要把两者混在一起。
+> RAM 权限不足**不会**让容器启动失败：`harvest` 仍然会启动并保持 healthy。权限不足
+> 只影响对应的资产类型（快照 `type_states[<TYPE>]` 为 `failed`，`error_class = permission_denied`），
+> 其他类型照常发布；只有所有类型都失败/未采集的轮次才会 `Aborted`（零帧，报告里记 `[auth]`）。
+> 启动失败优先看 `harvest-bootstrap` 日志（身份 / 网关 / standing），不要把两者混在一起。
 
 一个 RAM 用户可能同时有两类错误，按域排查：
 
 | 错误码 | 域 | 说明 |
 | --- | --- | --- |
-| `Forbidden.RAM` | 资源域（ECS / VPC） | 少 `ecs:Describe*` / `vpc:Describe*` |
+| `Forbidden.RAM` | 资源域（ECS / VPC / CBN） | 少 `ecs:Describe*` / `vpc:Describe*` / `cbn:Describe*` |
 | `NotAuthorized` | 财务域（BSS） | 少 `bss:QueryAccountBill`：资产有数据、账单一直空 |
 
 排查顺序：
 
 1. 确认 AccessKey 属于哪个 RAM 用户（RAM → 用户 → 认证管理 → AccessKey）；
 2. `aliyun ram ListPoliciesForUser --UserName <user>` 看策略是否真的挂上（新用户默认零策略）；
-3. **分域验**：资产用 §5.1 的 `ecs/vpc` 四条，账单用最后两条 —— 资产全绿不代表账单有权；
+3. **分域验**：资产用 §5.1 的 `ecs/vpc/cbn` 命令，账单用最后两条 —— 资产全绿不代表账单有权；
 4. 检查 Permission Boundary / SCP / 自定义策略里的地域或资源条件；
 5. 注意 `DescribeRegions`、`GetCallerIdentity` 成功**不代表**有 `DescribeInstances` 权限。
 
@@ -333,15 +368,16 @@ openssl x509 -in harvest-run/state/identity/client.crt -noout -subject
 # subject=CN=harvest:aliyun-prod
 ```
 
-### 6.5 某类资产为空导致 `Aborted`
+### 6.5 某类资产为空：类型级 `failed`
 
 采集器默认 `allow_empty = false`：某一类资产（例如账号里确实没有 EIP）整类 0 行时，
-这一轮会 `Aborted`，避免把「没采到」当成「都不存在了」。
+该类型记为 `failed`（`error_class = integrity`），避免把「没采到」当成「都不存在了」；
+其余类型仍会正常发布。只有所有类型都 `failed`/`skipped` 时整轮才 `Aborted`。
 
-如果账号确实没有该类资产，在 `harvest.toml` 显式放行对应类型：
+如果账号确实没有该类资产，在 `harvest.toml` 显式放行对应类型（十类资产都可用）：
 
 ```toml
-allow_empty = ["EIP"]     # 或 true（会同时关掉四类的保护）
+allow_empty = ["EIP"]     # 或 true（会同时关掉全部类型的保护）
 ```
 
 ## 7. 安全与运维

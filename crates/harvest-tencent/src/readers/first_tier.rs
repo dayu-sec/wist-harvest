@@ -1,0 +1,641 @@
+//! 第一梯队网络对象 reader（§4.3）：ENI、对等连接、CCN、安全组、NAT、网络 ACL。
+//!
+//! 规则明细全部后置；带规则语义的对象只输出 `rules_state = not_collected` 占位。
+
+use harvest_core::error::HarvestError;
+use harvest_core::model::{
+    CloudNetwork, CloudNetworkAttachment, NatGateway, NetworkAcl, NetworkInterface,
+    NetworkInterfacePrivateIp, Presence, RulesState, SecurityGroup, VpcPeering,
+};
+use harvest_core::time::{cloud_time_presence, presence_non_empty};
+use serde_json::{Map, Value};
+
+use super::{MapContext, required_id};
+use crate::client::ApiAction;
+use crate::value::{as_str, presence_bool, presence_i64, presence_str, presence_tags};
+
+pub const DESCRIBE_NETWORK_INTERFACES: ApiAction = ApiAction {
+    name: "DescribeNetworkInterfaces",
+    host: "vpc.tencentcloudapi.com",
+    version: "2017-03-12",
+    service: "vpc",
+};
+
+pub const DESCRIBE_VPC_PEERING_CONNECTIONS: ApiAction = ApiAction {
+    name: "DescribeVpcPeeringConnections",
+    host: "vpc.tencentcloudapi.com",
+    version: "2017-03-12",
+    service: "vpc",
+};
+
+pub const DESCRIBE_CCNS: ApiAction = ApiAction {
+    name: "DescribeCcns",
+    host: "vpc.tencentcloudapi.com",
+    version: "2017-03-12",
+    service: "vpc",
+};
+
+pub const DESCRIBE_CCN_ATTACHED_INSTANCES: ApiAction = ApiAction {
+    name: "DescribeCcnAttachedInstances",
+    host: "vpc.tencentcloudapi.com",
+    version: "2017-03-12",
+    service: "vpc",
+};
+
+pub const DESCRIBE_SECURITY_GROUPS: ApiAction = ApiAction {
+    name: "DescribeSecurityGroups",
+    host: "vpc.tencentcloudapi.com",
+    version: "2017-03-12",
+    service: "vpc",
+};
+
+pub const DESCRIBE_NAT_GATEWAYS: ApiAction = ApiAction {
+    name: "DescribeNatGateways",
+    host: "vpc.tencentcloudapi.com",
+    version: "2017-03-12",
+    service: "vpc",
+};
+
+pub const NETWORK_INTERFACE_SET_KEY: &str = "NetworkInterfaceSet";
+pub const PEERING_CONNECTION_SET_KEY: &str = "PeeringConnectionSet";
+pub const CCN_SET_KEY: &str = "CcnSet";
+pub const CCN_ATTACHED_INSTANCE_SET_KEY: &str = "InstanceSet";
+pub const SECURITY_GROUP_SET_KEY: &str = "SecurityGroupSet";
+pub const NAT_GATEWAY_SET_KEY: &str = "NatGatewaySet";
+
+fn non_empty_presence(value: Option<&Value>) -> Presence<String> {
+    match value {
+        None => Presence::Absent,
+        Some(Value::Null) => Presence::Null,
+        Some(value) => {
+            let text = as_str(Some(value));
+            if text.trim().is_empty() {
+                Presence::Present(String::new())
+            } else {
+                Presence::Present(text)
+            }
+        }
+    }
+}
+
+fn first_present<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a Value> {
+    keys.iter().find_map(|key| obj.get(*key))
+}
+
+fn presence_str_any(obj: &Map<String, Value>, keys: &[&str]) -> Presence<String> {
+    non_empty_presence(first_present(obj, keys))
+}
+
+fn string_list_from_value(value: &Value) -> Vec<String> {
+    match value {
+        Value::Array(items) => items
+            .iter()
+            .filter_map(|item| match item {
+                Value::String(text) => Some(text.clone()),
+                Value::Object(obj) => {
+                    let text = as_str(
+                        obj.get("InstanceId")
+                            .or_else(|| obj.get("SubnetId"))
+                            .or_else(|| obj.get("Address"))
+                            .or_else(|| obj.get("PublicIpAddress"))
+                            .or_else(|| obj.get("PrivateIpAddress"))
+                            .or_else(|| obj.get("SecurityGroupId"))
+                            .or_else(|| obj.get("GroupId"))
+                            .or_else(|| obj.get("Value")),
+                    );
+                    (!text.trim().is_empty()).then_some(text)
+                }
+                other if !other.is_null() => {
+                    let text = as_str(Some(other));
+                    (!text.trim().is_empty()).then_some(text)
+                }
+                _ => None,
+            })
+            .collect(),
+        other if !other.is_null() => {
+            let text = as_str(Some(other));
+            if text.trim().is_empty() {
+                Vec::new()
+            } else {
+                vec![text]
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn presence_string_list_any(obj: &Map<String, Value>, keys: &[&str]) -> Presence<Vec<String>> {
+    match first_present(obj, keys) {
+        None => Presence::Absent,
+        Some(Value::Null) => Presence::Null,
+        Some(value) => Presence::Present(string_list_from_value(value)),
+    }
+}
+
+pub fn normalize_attachment_instance_type(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "VPC" => "vpc",
+        "VBR" => "vbr",
+        "DC" | "DCG" | "DCGW" | "DIRECTCONNECT" | "DIRECT_CONNECT_GATEWAY" => "dcgw",
+        "VPN" | "VPNGW" | "VPN_GATEWAY" | "VPNCONN" => "vpn",
+        _ => "unknown",
+    }
+}
+
+pub fn map_network_interface(
+    obj: &Map<String, Value>,
+    ctx: &MapContext<'_>,
+) -> Result<NetworkInterface, HarvestError> {
+    let id = required_id(
+        obj,
+        "NetworkInterfaceId",
+        DESCRIBE_NETWORK_INTERFACES.name,
+        ctx.region,
+    )?;
+    let name = {
+        let name = as_str(obj.get("NetworkInterfaceName"));
+        if name.is_empty() { id.clone() } else { name }
+    };
+
+    let instance_id = match obj.get("Attachment") {
+        None => Presence::Absent,
+        Some(Value::Null) => Presence::Null,
+        Some(Value::Object(attachment)) => non_empty_presence(attachment.get("InstanceId")),
+        Some(_) => Presence::Absent,
+    };
+
+    let private_ips = match obj.get("PrivateIpAddressSet") {
+        None => Presence::Absent,
+        Some(Value::Null) => Presence::Null,
+        Some(Value::Array(items)) => Presence::Present(
+            items
+                .iter()
+                .filter_map(Value::as_object)
+                .filter_map(|item| {
+                    let address = as_str(item.get("PrivateIpAddress"));
+                    if address.is_empty() {
+                        return None;
+                    }
+                    Some(NetworkInterfacePrivateIp {
+                        address,
+                        is_primary: presence_bool(item, "Primary"),
+                        public_ip_address: match item.get("PublicIpAddress") {
+                            None => Presence::Absent,
+                            Some(Value::Null) => Presence::Null,
+                            Some(value) => {
+                                let text = as_str(Some(value)).trim().to_string();
+                                Presence::Present(text)
+                            }
+                        },
+                    })
+                })
+                .collect(),
+        ),
+        Some(_) => Presence::Present(Vec::new()),
+    };
+
+    let ipv6_addresses = match obj.get("Ipv6AddressSet") {
+        None => Presence::Absent,
+        Some(Value::Null) => Presence::Null,
+        Some(Value::Array(items)) => Presence::Present(
+            items
+                .iter()
+                .filter_map(|item| match item {
+                    Value::String(text) if !text.trim().is_empty() => Some(text.clone()),
+                    Value::Object(inner) => {
+                        let address = as_str(
+                            inner
+                                .get("Address")
+                                .or_else(|| inner.get("Ipv6Address"))
+                                .or_else(|| inner.get("Ipv6AddressIp")),
+                        );
+                        (!address.trim().is_empty()).then_some(address)
+                    }
+                    _ => None,
+                })
+                .collect(),
+        ),
+        Some(_) => Presence::Present(Vec::new()),
+    };
+
+    let security_group_ids = presence_string_list_any(obj, &["GroupSet", "SecurityGroupSet"]);
+
+    Ok(NetworkInterface {
+        src_resource_id: id.clone(),
+        resource_name: name,
+        region: ctx.region.to_string(),
+        region_name: ctx.region_name.to_string(),
+        vpc_id: presence_str(obj, "VpcId"),
+        subnet_id: presence_str(obj, "SubnetId"),
+        instance_id,
+        mac_address: presence_str(obj, "MacAddress"),
+        is_primary: presence_bool(obj, "Primary"),
+        status: presence_str_any(obj, &["State", "Status"]),
+        zone: presence_str(obj, "Zone"),
+        private_ips,
+        ipv6_addresses,
+        security_group_ids,
+        description: presence_str_any(obj, &["NetworkInterfaceDescription", "Description"]),
+        created_time: cloud_time_presence(
+            as_str_opt(obj.get("CreatedTime")).as_deref(),
+            "NetworkInterface.CreatedTime",
+        ),
+        tags: presence_tags(obj, "TagSet"),
+        rules_state: RulesState::not_applicable(),
+    })
+}
+
+fn as_str_opt(value: Option<&Value>) -> Option<String> {
+    match value {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(as_str(Some(value))),
+    }
+}
+
+pub fn map_vpc_peering(
+    obj: &Map<String, Value>,
+    ctx: &MapContext<'_>,
+) -> Result<VpcPeering, HarvestError> {
+    let id = required_id(
+        obj,
+        "PeeringConnectionId",
+        DESCRIBE_VPC_PEERING_CONNECTIONS.name,
+        ctx.region,
+    )?;
+    let name = {
+        let name = as_str(obj.get("PeeringConnectionName"));
+        if name.is_empty() { id.clone() } else { name }
+    };
+
+    Ok(VpcPeering {
+        src_resource_id: id.clone(),
+        resource_name: name,
+        region: ctx.region.to_string(),
+        region_name: ctx.region_name.to_string(),
+        vpc_id: presence_str(obj, "VpcId"),
+        vpc_account_id: if ctx.account_id.is_empty() {
+            Presence::Absent
+        } else {
+            Presence::Present(ctx.account_id.to_string())
+        },
+        vpc_region: presence_non_empty(Some(ctx.region)),
+        peer_vpc_id: presence_str(obj, "PeerVpcId"),
+        peer_account_id: presence_str_any(obj, &["PeerUin", "PeerAccountId"]),
+        peer_region: presence_str_any(obj, &["PeerRegion", "PeerRegionName"]),
+        status: presence_str_any(obj, &["State", "Status"]),
+        bandwidth_mbps: presence_i64(obj, "Bandwidth"),
+        description: presence_str_any(obj, &["PeeringConnectionDescription", "Description"]),
+        created_time: cloud_time_presence(
+            as_str_opt(obj.get("CreatedTime")).as_deref(),
+            "VpcPeering.CreatedTime",
+        ),
+        rules_state: RulesState::not_applicable(),
+    })
+}
+
+pub fn map_ccn_attachment(
+    obj: &Map<String, Value>,
+    ccn_id: &str,
+) -> Result<CloudNetworkAttachment, HarvestError> {
+    let instance_id = required_id(obj, "InstanceId", DESCRIBE_CCN_ATTACHED_INSTANCES.name, "")?;
+    let reported = as_str(obj.get("InstanceType"));
+    let instance_type = normalize_attachment_instance_type(&reported).to_string();
+    Ok(CloudNetworkAttachment {
+        identity_key: format!("{ccn_id}:{instance_type}:{instance_id}"),
+        instance_type,
+        reported_instance_type: presence_str(obj, "InstanceType"),
+        instance_id,
+        instance_name: presence_str(obj, "InstanceName"),
+        instance_region: presence_str(obj, "InstanceRegion"),
+        instance_account_id: presence_str_any(obj, &["InstanceAccountId", "InstanceUin", "Uin"]),
+        status: presence_str_any(obj, &["State", "Status"]),
+        attached_at: cloud_time_presence(
+            as_str_opt(obj.get("AttachedTime")).as_deref(),
+            "CloudNetworkAttachment.AttachedTime",
+        ),
+        route_table_id: presence_str_any(obj, &["RouteTableId", "RouteTableIds"]),
+    })
+}
+
+pub fn map_cloud_network(
+    obj: &Map<String, Value>,
+    ctx: &MapContext<'_>,
+    mut attachments: Vec<CloudNetworkAttachment>,
+) -> Result<CloudNetwork, HarvestError> {
+    attachments.sort_by(|left, right| left.identity_key.cmp(&right.identity_key));
+    attachments.dedup_by(|left, right| left.identity_key == right.identity_key);
+    let id = required_id(obj, "CcnId", DESCRIBE_CCNS.name, ctx.region)?;
+    let name = {
+        let name = as_str(obj.get("CcnName"));
+        if name.is_empty() { id.clone() } else { name }
+    };
+    Ok(CloudNetwork {
+        src_resource_id: id,
+        resource_name: name,
+        account_id: ctx.account_id.to_string(),
+        region: ctx.region.to_string(),
+        region_name: ctx.region_name.to_string(),
+        status: presence_str_any(obj, &["State", "Status"]),
+        bandwidth_mode: presence_str(obj, "BandwidthMode"),
+        route_mode: presence_str(obj, "RouteMode"),
+        description: presence_str_any(obj, &["Description", "CcnDescription"]),
+        created_time: cloud_time_presence(
+            as_str_opt(first_present(obj, &["CreateTime", "CreatedTime"])).as_deref(),
+            "CloudNetwork.CreateTime",
+        ),
+        tags: presence_tags(obj, "TagSet"),
+        attachments: Presence::Present(attachments),
+        rules_state: RulesState::not_collected(&["route_tables", "routes"]),
+    })
+}
+
+pub fn map_security_group(
+    obj: &Map<String, Value>,
+    ctx: &MapContext<'_>,
+) -> Result<SecurityGroup, HarvestError> {
+    let id = required_id(
+        obj,
+        "SecurityGroupId",
+        DESCRIBE_SECURITY_GROUPS.name,
+        ctx.region,
+    )?;
+    let name = {
+        let name = as_str(obj.get("SecurityGroupName"));
+        if name.is_empty() { id.clone() } else { name }
+    };
+    Ok(SecurityGroup {
+        src_resource_id: id,
+        resource_name: name,
+        region: ctx.region.to_string(),
+        region_name: ctx.region_name.to_string(),
+        description: presence_str_any(obj, &["SecurityGroupDesc", "Description"]),
+        resource_group_id: presence_str_any(obj, &["ProjectId", "ResourceGroupId"]),
+        created_time: cloud_time_presence(
+            as_str_opt(obj.get("CreatedTime")).as_deref(),
+            "SecurityGroup.CreatedTime",
+        ),
+        tags: presence_tags(obj, "TagSet"),
+        rules_state: RulesState::not_collected(&["ingress", "egress"]),
+    })
+}
+
+pub fn map_nat_gateway(
+    obj: &Map<String, Value>,
+    ctx: &MapContext<'_>,
+) -> Result<NatGateway, HarvestError> {
+    let id = required_id(obj, "NatGatewayId", DESCRIBE_NAT_GATEWAYS.name, ctx.region)?;
+    let name = {
+        let name = as_str(obj.get("NatGatewayName"));
+        if name.is_empty() {
+            let fallback = as_str(obj.get("Name"));
+            if fallback.is_empty() {
+                id.clone()
+            } else {
+                fallback
+            }
+        } else {
+            name
+        }
+    };
+    Ok(NatGateway {
+        src_resource_id: id,
+        resource_name: name,
+        region: ctx.region.to_string(),
+        region_name: ctx.region_name.to_string(),
+        vpc_id: presence_str(obj, "VpcId"),
+        zone: presence_str_any(obj, &["Zone", "ZoneId"]),
+        nat_type: presence_str_any(obj, &["NatType", "NatGatewayType"]),
+        status: presence_str_any(obj, &["State", "Status"]),
+        spec: presence_str_any(obj, &["Spec", "InternetChargeType"]),
+        bandwidth_mbps: presence_i64(obj, "Bandwidth"),
+        public_ip_addresses: presence_string_list_any(
+            obj,
+            &["PublicIpAddressSet", "PublicIpAddresses"],
+        ),
+        security_group_ids: presence_string_list_any(
+            obj,
+            &["SecurityGroupSet", "SecurityGroupIds", "GroupSet"],
+        ),
+        description: presence_str_any(obj, &["Description", "NatGatewayDescription"]),
+        created_time: cloud_time_presence(
+            as_str_opt(obj.get("CreatedTime")).as_deref(),
+            "NatGateway.CreatedTime",
+        ),
+        tags: presence_tags(obj, "TagSet"),
+        rules_state: RulesState::not_collected(&["snat", "dnat"]),
+    })
+}
+
+pub fn map_network_acl(
+    obj: &Map<String, Value>,
+    ctx: &MapContext<'_>,
+) -> Result<NetworkAcl, HarvestError> {
+    let id = required_id(
+        obj,
+        "NetworkAclId",
+        super::network::DESCRIBE_NETWORK_ACLS.name,
+        ctx.region,
+    )?;
+    let name = {
+        let name = as_str(obj.get("NetworkAclName"));
+        if name.is_empty() { id.clone() } else { name }
+    };
+    let subnet_ids = presence_string_list_any(obj, &["SubnetSet", "SubnetIds"]);
+    Ok(NetworkAcl {
+        src_resource_id: id,
+        resource_name: name,
+        region: ctx.region.to_string(),
+        region_name: ctx.region_name.to_string(),
+        vpc_id: presence_str(obj, "VpcId"),
+        subnet_ids,
+        description: presence_str_any(obj, &["Description", "NetworkAclDescription"]),
+        created_time: cloud_time_presence(
+            as_str_opt(obj.get("CreatedTime")).as_deref(),
+            "NetworkAcl.CreatedTime",
+        ),
+        tags: presence_tags(obj, "TagSet"),
+        rules_state: RulesState::not_collected(&["ingress", "egress"]),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    static EMPTY: std::sync::LazyLock<std::collections::BTreeMap<String, String>> =
+        std::sync::LazyLock::new(std::collections::BTreeMap::new);
+
+    fn ctx() -> MapContext<'static> {
+        MapContext {
+            region: "ap-guangzhou",
+            region_name: "华南地区(广州)",
+            projects: &EMPTY,
+            account_id: "1300000000",
+        }
+    }
+
+    #[test]
+    fn maps_eni_fields_and_tristate() {
+        let value = json!({
+            "NetworkInterfaceId": "eni-1",
+            "NetworkInterfaceName": "",
+            "VpcId": "vpc-1",
+            "SubnetId": "subnet-1",
+            "Zone": "ap-guangzhou-6",
+            "MacAddress": "00:11:22:33:44:55",
+            "Primary": true,
+            "State": "AVAILABLE",
+            "NetworkInterfaceDescription": "primary",
+            "CreatedTime": "2026-10-01 10:00:00",
+            "Attachment": {"InstanceId": "ins-1"},
+            "PrivateIpAddressSet": [
+                {"PrivateIpAddress": "10.0.1.10", "Primary": true, "PublicIpAddress": "203.0.113.10"},
+                {"PrivateIpAddress": "10.0.1.11", "Primary": false}
+            ],
+            "Ipv6AddressSet": [{"Address": "2408::1"}],
+            "GroupSet": ["sg-1"],
+            "TagSet": [{"Key": "env", "Value": "prod"}]
+        });
+        let eni = map_network_interface(value.as_object().unwrap(), &ctx()).unwrap();
+        assert_eq!(eni.src_resource_id, "eni-1");
+        assert_eq!(eni.resource_name, "eni-1");
+        assert_eq!(eni.instance_id, Presence::Present("ins-1".into()));
+        assert_eq!(eni.is_primary, Presence::Present(true));
+        assert_eq!(eni.private_ips.value().unwrap().len(), 2);
+        assert_eq!(
+            eni.private_ips.value().unwrap()[0].public_ip_address,
+            Presence::Present("203.0.113.10".into())
+        );
+        assert!(
+            eni.private_ips.value().unwrap()[1]
+                .public_ip_address
+                .is_absent()
+        );
+        assert_eq!(
+            eni.ipv6_addresses.value().unwrap(),
+            &vec!["2408::1".to_string()]
+        );
+        assert_eq!(
+            eni.security_group_ids.value().unwrap(),
+            &vec!["sg-1".to_string()]
+        );
+        assert_eq!(
+            eni.created_time,
+            Presence::Present("2026-10-01T10:00:00Z".into())
+        );
+        assert_eq!(
+            eni.rules_state.state,
+            harvest_core::model::RuleCollectionState::NotApplicable
+        );
+    }
+
+    #[test]
+    fn maps_peering_and_ccn_attachment_identity() {
+        let value = json!({
+            "PeeringConnectionId": "pcx-1",
+            "PeeringConnectionName": "peer-a",
+            "VpcId": "vpc-1",
+            "PeerVpcId": "vpc-2",
+            "PeerUin": "1300000001",
+            "PeerRegion": "ap-shanghai",
+            "State": "ACTIVE",
+            "Bandwidth": 100,
+            "CreatedTime": "2026-10-01 10:00:00"
+        });
+        let peering = map_vpc_peering(value.as_object().unwrap(), &ctx()).unwrap();
+        assert_eq!(
+            peering.vpc_account_id,
+            Presence::Present("1300000000".into())
+        );
+        assert_eq!(
+            peering.peer_account_id,
+            Presence::Present("1300000001".into())
+        );
+        assert_eq!(peering.bandwidth_mbps, Presence::Present(100));
+
+        let attachment = json!({
+            "InstanceId": "vpc-2",
+            "InstanceType": "VPC",
+            "InstanceName": "peer-vpc",
+            "InstanceRegion": "ap-shanghai",
+            "State": "ATTACHED",
+            "AttachedTime": "2026-10-01 10:00:00",
+            "RouteTableId": "rtb-1"
+        });
+        let mapped = map_ccn_attachment(attachment.as_object().unwrap(), "ccn-1").unwrap();
+        assert_eq!(mapped.instance_type, "vpc");
+        assert_eq!(mapped.identity_key, "ccn-1:vpc:vpc-2");
+        assert_eq!(
+            mapped.reported_instance_type,
+            Presence::Present("VPC".into())
+        );
+    }
+
+    #[test]
+    fn rule_bearing_objects_default_to_not_collected() {
+        let sg = map_security_group(
+            json!({"SecurityGroupId": "sg-1", "SecurityGroupName": "web"})
+                .as_object()
+                .unwrap(),
+            &ctx(),
+        )
+        .unwrap();
+        assert_eq!(
+            sg.rules_state.state,
+            harvest_core::model::RuleCollectionState::NotCollected
+        );
+        assert_eq!(sg.rules_state.parts.len(), 2);
+
+        let nat = map_nat_gateway(
+            json!({"NatGatewayId": "nat-1", "PublicIpAddressSet": ["203.0.113.10"]})
+                .as_object()
+                .unwrap(),
+            &ctx(),
+        )
+        .unwrap();
+        assert_eq!(
+            nat.public_ip_addresses.value().unwrap(),
+            &vec!["203.0.113.10".to_string()]
+        );
+        assert_eq!(nat.rules_state.parts.len(), 2);
+
+        let acl = map_network_acl(
+            json!({"NetworkAclId": "acl-1", "SubnetSet": [{"SubnetId": "subnet-1"}]})
+                .as_object()
+                .unwrap(),
+            &ctx(),
+        )
+        .unwrap();
+        assert_eq!(
+            acl.subnet_ids.value().unwrap(),
+            &vec!["subnet-1".to_string()]
+        );
+        assert_eq!(acl.rules_state.parts.len(), 2);
+    }
+
+    #[test]
+    fn maps_security_group_ids_from_strings_and_objects() {
+        for group_set in [
+            json!(["sg-1", "sg-2"]),
+            json!([{"SecurityGroupId": "sg-1"}, {"GroupId": "sg-2"}]),
+        ] {
+            let value = json!({"NetworkInterfaceId": "eni-1", "GroupSet": group_set});
+            let eni = map_network_interface(value.as_object().unwrap(), &ctx()).unwrap();
+            assert_eq!(
+                eni.security_group_ids.value().unwrap(),
+                &vec!["sg-1".to_string(), "sg-2".to_string()]
+            );
+        }
+    }
+
+    #[test]
+    fn optional_fields_keep_tristate() {
+        let value =
+            json!({"NetworkInterfaceId": "eni-1", "PrivateIpAddressSet": null, "VpcId": null});
+        let eni = map_network_interface(value.as_object().unwrap(), &ctx()).unwrap();
+        assert!(eni.private_ips.is_null());
+        assert!(eni.vpc_id.is_null());
+        assert!(eni.tags.is_absent());
+    }
+}

@@ -1,22 +1,25 @@
 //! 从 spool 组装一帧完整快照。
 //!
-//! 两件容易做错的事：
-//!
-//! - **EIP 双路合并**：同一地域两路分页（`wanip` 带过滤、`all` 不带）会重叠，
-//!   必须按 `AddressId` 去重，且不能用两路 `TotalCount` 相加当最终数量。
-//! - **输出稳定**：数组按 `source_asset_id` 排序，保证同一 `snap_id` 重放时
-//!   帧字节一致（幂等可对比）。
+//! - **EIP 双路合并**：同一地域两路分页会重叠，按 `AddressId` 去重。
+//! - **类型级 partial**：`failed`/`skipped` 的数组为空；`partial` 只包含成功工作项的行。
+//! - **输出稳定**：数组按 `source_asset_id` 排序，保证同一 `snap_id` 重放时帧字节一致。
+//! - **规模护栏**：去重后的主机数超过 `max_hosts` 直接 `Unsupported`（零帧）。
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::de::DeserializeOwned;
 
-use crate::error::HarvestError;
+use crate::error::{ErrorClass, HarvestError};
+use crate::integrity::TypeVerification;
 use crate::model::{
-    AssetType, Assets, CloudHost, Coverage, Eip, NativeSnapshot, Stats, Subnet, TypeStat, Vpc,
+    AssetType, Assets, CloudHost, CloudNetwork, Coverage, Eip, NatGateway, NativeSnapshot,
+    NetworkAcl, NetworkInterface, SecurityGroup, Stats, Subnet, TypeCollectionState, TypeStat,
+    TypeState, Vpc, VpcPeering,
 };
 use crate::scope::Scope;
 use crate::spool::Spool;
+
+pub const GLOBAL_REGION: &str = "global";
 
 #[derive(Debug, Clone)]
 pub struct AssembleOutcome {
@@ -28,59 +31,150 @@ pub struct AssembleOutcome {
 pub fn build_snapshot(
     spool: &Spool,
     scope: &Scope,
-    coverage: Coverage,
+    declared_coverage: Coverage,
+    verification: BTreeMap<AssetType, TypeVerification>,
+    supported_types: &[AssetType],
+    max_hosts: u64,
 ) -> Result<AssembleOutcome, HarvestError> {
     let manifest = spool.manifest();
 
-    let hosts = load_sorted::<CloudHost>(spool, AssetType::CloudHost)?;
-    check_unique(
-        AssetType::CloudHost,
-        hosts.iter().map(|h| h.source_asset_id.as_str()),
-    )?;
+    let mut type_states: BTreeMap<AssetType, TypeState> = supported_types
+        .iter()
+        .copied()
+        .map(|asset_type| {
+            let state = match verification.get(&asset_type) {
+                Some(ver) => state_from_verification(ver),
+                None => TypeState::skipped(),
+            };
+            (asset_type, state)
+        })
+        .collect();
 
-    let eips = load_eips(spool)?;
-    let (eips, duplicate_eip_rows) = dedupe_eips(eips);
+    let publishable = |states: &BTreeMap<AssetType, TypeState>, asset_type: AssetType| -> bool {
+        matches!(
+            states.get(&asset_type).map(|state| state.state),
+            Some(TypeCollectionState::Complete | TypeCollectionState::Partial)
+        )
+    };
 
-    let vpcs = load_sorted::<Vpc>(spool, AssetType::Vpc)?;
-    check_unique(
-        AssetType::Vpc,
-        vpcs.iter().map(|v| v.source_asset_id.as_str()),
-    )?;
+    let mark_failed =
+        |states: &mut BTreeMap<AssetType, TypeState>, asset_type: AssetType, message: String| {
+            states.insert(
+                asset_type,
+                TypeState {
+                    state: TypeCollectionState::Failed,
+                    error_class: Some(ErrorClass::Integrity.as_str().to_string()),
+                    error: Some(crate::redact::scrub(&message)),
+                    completed_items: None,
+                    failed_items: None,
+                },
+            );
+        };
 
-    let subnets = load_sorted::<Subnet>(spool, AssetType::SubNet)?;
-    check_unique(
-        AssetType::SubNet,
-        subnets.iter().map(|s| s.source_asset_id.as_str()),
-    )?;
+    // --- 主机 ---
+    let mut hosts: Vec<CloudHost> = Vec::new();
+    if publishable(&type_states, AssetType::CloudHost) {
+        match load_sorted::<CloudHost>(spool, AssetType::CloudHost).and_then(|rows| {
+            check_unique(
+                AssetType::CloudHost,
+                rows.iter().map(|h| h.source_asset_id.as_str()),
+            )?;
+            Ok(rows)
+        }) {
+            Ok(rows) => hosts = rows,
+            Err(err) => mark_failed(&mut type_states, AssetType::CloudHost, err.message),
+        }
+    }
+    if hosts.len() as u64 > max_hosts {
+        return Err(HarvestError::new(
+            ErrorClass::Unsupported,
+            format!(
+                "账号 {} 主机数 {} 超过第一梯队上限 {}（超限账号不发帧，不破坏既有数据）",
+                declared_coverage.account.as_deref().unwrap_or("<unknown>"),
+                hosts.len(),
+                max_hosts
+            ),
+        ));
+    }
+
+    // --- EIP（双路合并去重，不是错误） ---
+    let mut duplicate_eip_rows = 0u64;
+    let mut eips: Vec<Eip> = Vec::new();
+    if publishable(&type_states, AssetType::Eip) {
+        match load_eips(spool) {
+            Ok(rows) => {
+                let (deduped, dropped) = dedupe_eips(rows);
+                eips = deduped;
+                duplicate_eip_rows = dropped;
+            }
+            Err(err) => mark_failed(&mut type_states, AssetType::Eip, err.message),
+        }
+    }
+
+    // --- 其余类型：统一排序 + 唯一校验 ---
+    macro_rules! load_type {
+        ($variant:expr, $ty:ty, $out:ident) => {
+            let mut $out: Vec<$ty> = Vec::new();
+            if publishable(&type_states, $variant) {
+                match load_sorted::<$ty>(spool, $variant).and_then(|rows| {
+                    check_unique($variant, rows.iter().map(|row| row.source_asset_id()))?;
+                    Ok(rows)
+                }) {
+                    Ok(rows) => $out = rows,
+                    Err(err) => mark_failed(&mut type_states, $variant, err.message),
+                }
+            }
+        };
+    }
+
+    load_type!(AssetType::Vpc, Vpc, vpcs);
+    load_type!(AssetType::SubNet, Subnet, subnets);
+    load_type!(
+        AssetType::NetworkInterface,
+        NetworkInterface,
+        network_interfaces
+    );
+    load_type!(AssetType::VpcPeering, VpcPeering, vpc_peerings);
+    load_type!(AssetType::CloudNetwork, CloudNetwork, cloud_networks);
+    load_type!(AssetType::SecurityGroup, SecurityGroup, security_groups);
+    load_type!(AssetType::NatGateway, NatGateway, nat_gateways);
+    load_type!(AssetType::NetworkAcl, NetworkAcl, network_acls);
 
     let mut host_regions: BTreeMap<String, u64> = BTreeMap::new();
     for host in &hosts {
         *host_regions.entry(host.region.clone()).or_insert(0) += 1;
     }
 
+    let stat = |total: usize, regions: Option<BTreeMap<String, u64>>| TypeStat {
+        total: total as u64,
+        regions,
+    };
     let stats = Stats {
-        cloud_host: TypeStat {
-            total: hosts.len() as u64,
-            regions: Some(host_regions),
-        },
-        eip: TypeStat {
-            total: eips.len() as u64,
-            regions: None,
-        },
-        vpc: TypeStat {
-            total: vpcs.len() as u64,
-            regions: None,
-        },
-        sub_net: TypeStat {
-            total: subnets.len() as u64,
-            regions: None,
-        },
+        cloud_host: stat(hosts.len(), Some(host_regions)),
+        eip: stat(eips.len(), None),
+        vpc: stat(vpcs.len(), None),
+        sub_net: stat(subnets.len(), None),
+        network_interface: stat(network_interfaces.len(), None),
+        vpc_peering: stat(vpc_peerings.len(), None),
+        cloud_network: stat(cloud_networks.len(), None),
+        security_group: stat(security_groups.len(), None),
+        nat_gateway: stat(nat_gateways.len(), None),
+        network_acl: stat(network_acls.len(), None),
     };
 
     let collected_at = if manifest.collected_at.is_empty() {
         manifest.created_at.clone()
     } else {
         manifest.collected_at.clone()
+    };
+
+    let complete = type_states
+        .values()
+        .all(|state| state.state == TypeCollectionState::Complete);
+    let coverage = Coverage {
+        complete,
+        type_states: Some(type_states),
+        ..declared_coverage
     };
 
     let snapshot = NativeSnapshot {
@@ -96,6 +190,12 @@ pub fn build_snapshot(
             eip: eips,
             vpc: vpcs,
             sub_net: subnets,
+            network_interface: network_interfaces,
+            vpc_peering: vpc_peerings,
+            cloud_network: cloud_networks,
+            security_group: security_groups,
+            nat_gateway: nat_gateways,
+            network_acl: network_acls,
         },
         stats,
         coverage,
@@ -105,6 +205,27 @@ pub fn build_snapshot(
         snapshot,
         duplicate_eip_rows,
     })
+}
+
+fn state_from_verification(ver: &TypeVerification) -> TypeState {
+    match ver.state {
+        TypeCollectionState::Complete => TypeState::complete(),
+        TypeCollectionState::Partial => TypeState {
+            state: TypeCollectionState::Partial,
+            error_class: ver.public_error_class(),
+            error: ver.error.clone().map(|e| crate::redact::scrub(&e)),
+            completed_items: Some(ver.completed_items),
+            failed_items: Some(ver.failed_items),
+        },
+        TypeCollectionState::Failed => TypeState {
+            state: TypeCollectionState::Failed,
+            error_class: ver.public_error_class(),
+            error: ver.error.clone().map(|e| crate::redact::scrub(&e)),
+            completed_items: Some(ver.completed_items),
+            failed_items: Some(ver.failed_items),
+        },
+        TypeCollectionState::Skipped => TypeState::skipped(),
+    }
 }
 
 fn load_sorted<T: DeserializeOwned + HasId>(
@@ -119,8 +240,7 @@ fn load_sorted<T: DeserializeOwned + HasId>(
     Ok(rows)
 }
 
-/// 读一个工作项的行。读取失败/行数不符一律是**完整性问题**（→ `Aborted`，零帧），
-/// 不是普通 IO 错误 —— 它直接决定这一帧能不能发。
+/// 读一个工作项的行。读取失败/行数不符一律是**完整性问题**。
 fn read_checked<T: DeserializeOwned>(
     spool: &Spool,
     record: &crate::spool::ItemRecord,
@@ -202,6 +322,27 @@ impl HasId for Subnet {
         &self.source_asset_id
     }
 }
+
+macro_rules! impl_has_id {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl HasId for $ty {
+                fn source_asset_id(&self) -> &str {
+                    &self.src_resource_id
+                }
+            }
+        )*
+    };
+}
+
+impl_has_id!(
+    NetworkInterface,
+    VpcPeering,
+    CloudNetwork,
+    SecurityGroup,
+    NatGateway,
+    NetworkAcl
+);
 
 #[cfg(test)]
 mod tests {

@@ -534,18 +534,22 @@ async fn malformed_xml_aborts_with_zero_frames() {
     let sink = RecordingSink::default();
     let outcome = run_once(&svc, &scope, &source, &sink, &RunOptions::default()).await;
 
-    assert_eq!(outcome.state, RunState::Aborted);
-    assert!(sink.frames.lock().unwrap().is_empty(), "Aborted 必须零帧");
-    assert!(
-        outcome
-            .report
-            .abort_reason
-            .as_deref()
-            .unwrap_or_default()
-            .contains("XML"),
-        "abort_reason={:?}",
-        outcome.report.abort_reason
+    // 类型级 partial：单个类型失败不再中止整轮，其余类型照常发布。
+    assert_eq!(
+        outcome.state,
+        RunState::Done,
+        "单类型失败应 partial 成功：{:?}",
+        outcome.report.errors
     );
+    let frames = sink.frames.lock().unwrap();
+    assert_eq!(frames.len(), 1, "至少一个类型 complete 就应发布");
+    let payload = body_of(&frames[0]);
+    assert_eq!(payload["assets"]["CLOUD_HOST"], json!([]));
+    assert_eq!(
+        payload["coverage"]["type_states"]["CLOUD_HOST"]["state"],
+        json!("failed")
+    );
+    assert_eq!(payload["coverage"]["complete"], json!(false));
 }
 
 #[tokio::test]
@@ -567,7 +571,12 @@ async fn disabling_a_type_downgrades_coverage_to_partial() {
     assert_eq!(outcome.state, RunState::Done, "{:?}", outcome.report.errors);
     let payload = body_of(&sink.frames.lock().unwrap()[0]);
     assert_eq!(payload["assets"]["SUB_NET"], json!([]));
-    assert_eq!(payload["coverage"]["scope"], json!("partial"));
+    assert_eq!(payload["coverage"]["scope"], json!("account"));
+    assert_eq!(payload["coverage"]["complete"], json!(false));
+    assert_eq!(
+        payload["coverage"]["type_states"]["SUB_NET"]["state"],
+        json!("skipped")
+    );
     assert!(
         !mock
             .actions()
