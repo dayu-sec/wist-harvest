@@ -596,6 +596,21 @@ async fn partial_type_publishes_completed_items_and_marks_type_partial() {
         2,
         "只发布成功地域的行"
     );
+    let host_report = &outcome.report.per_type["CLOUD_HOST"];
+    assert_eq!(host_report.state.as_deref(), Some("partial"));
+    assert_eq!(host_report.completed_items, Some(1));
+    assert_eq!(host_report.failed_items, Some(1));
+    assert!(host_report.error_class.is_some());
+    assert!(
+        outcome
+            .report
+            .items
+            .iter()
+            .any(|item| item.asset_type == "CLOUD_HOST"
+                && !item.completed
+                && item.error_class.is_some()),
+        "失败工作项应在报告里带 error_class"
+    );
 }
 
 #[tokio::test]
@@ -628,6 +643,18 @@ async fn empty_type_failure_does_not_drag_down_other_types() {
     );
     assert_eq!(payload["assets"]["CLOUD_HOST"], serde_json::json!([]));
     assert_eq!(payload["assets"]["VPC"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        outcome.report.per_type["CLOUD_HOST"].state.as_deref(),
+        Some("failed")
+    );
+    assert_eq!(
+        outcome.report.per_type["CLOUD_HOST"].error_class.as_deref(),
+        Some("integrity")
+    );
+    assert_eq!(
+        outcome.report.per_type["VPC"].state.as_deref(),
+        Some("complete")
+    );
 }
 
 #[tokio::test]

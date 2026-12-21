@@ -52,6 +52,18 @@ pub struct TypeReport {
     pub rows: u64,
     pub pages: u64,
     pub items: usize,
+    /// 类型级采集状态（`complete` / `partial` / `failed` / `skipped`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// 对外语义的错误类别（`auth` 映射为 `permission_denied`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_class: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_items: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_items: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,6 +82,8 @@ pub struct ItemReport {
     pub retries: u64,
     pub duration_ms: u64,
     pub request_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_class: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }

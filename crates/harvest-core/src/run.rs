@@ -12,7 +12,7 @@ use crate::assemble;
 use crate::config::ServiceConfig;
 use crate::error::{ErrorClass, HarvestError};
 use crate::lease;
-use crate::model::{AssetType, Coverage, TypeCollectionState};
+use crate::model::{AssetType, Coverage, TypeCollectionState, TypeState};
 use crate::report::{ErrorEntry, ItemReport, RunReport, ScopeReport, TypeReport};
 use crate::scope::Scope;
 use crate::source::{CompleteSnapshot, Sink, Source, WorkItem};
@@ -94,6 +94,7 @@ struct RunTrace {
     spool: Option<Spool>,
     published: Option<crate::source::PublishAck>,
     resumed: bool,
+    type_states: Option<BTreeMap<AssetType, TypeState>>,
 }
 
 pub async fn run_once<S, K>(
@@ -113,6 +114,7 @@ where
         spool: None,
         published: None,
         resumed: false,
+        type_states: None,
     };
 
     let mut abort: Option<HarvestError> = None;
@@ -350,6 +352,20 @@ where
 
     // 类型级完整性判定：全局结构错误仍 Aborted；单类型失败/部分成功进入 type_states。
     let verification = source.verify(spool.manifest())?;
+    // 先记到运行报告（即使随后因全部失败 Aborted，也要能看出失败类型）。
+    trace.type_states = Some(
+        source
+            .supported_types()
+            .into_iter()
+            .map(|asset_type| {
+                let state = verification
+                    .get(&asset_type)
+                    .map(assemble::state_from_verification)
+                    .unwrap_or_else(TypeState::skipped);
+                (asset_type, state)
+            })
+            .collect(),
+    );
     // 所有计划类型都 failed/skipped 时保持底线：Aborted 零帧。
     let has_publishable = verification.values().any(|ver| {
         matches!(
@@ -398,6 +414,9 @@ where
         &source.supported_types(),
         svc.service.max_hosts,
     )?;
+    if let Some(states) = assembled.snapshot.coverage.type_states.as_ref() {
+        trace.type_states = Some(states.clone());
+    }
     // 组装期可能把类型标为 failed（重复 ID、spool 文件缺失）。若已无任何可发布类型，
     // 仍必须保持「零帧」底线。
     let any_assembled = assembled
@@ -544,12 +563,21 @@ fn build_report(
         let manifest = spool.manifest();
         for asset_type in manifest.planned_types() {
             let records = manifest.items_of(asset_type);
+            let state = trace
+                .type_states
+                .as_ref()
+                .and_then(|states| states.get(&asset_type));
             per_type.insert(
                 asset_type.as_str().to_string(),
                 TypeReport {
                     rows: records.iter().map(|r| r.rows).sum(),
                     pages: records.iter().map(|r| r.pages).sum(),
                     items: records.len(),
+                    state: state.map(|state| state.state.as_str().to_string()),
+                    error_class: state.and_then(|state| state.error_class.clone()),
+                    error: state.and_then(|state| state.error.clone()),
+                    completed_items: state.and_then(|state| state.completed_items),
+                    failed_items: state.and_then(|state| state.failed_items),
                 },
             );
         }
@@ -566,6 +594,10 @@ fn build_report(
                 retries: record.retries,
                 duration_ms: record.duration_ms,
                 request_ids: record.request_ids.clone(),
+                error_class: record.error_class.map(|class| match class {
+                    ErrorClass::Auth => "permission_denied".to_string(),
+                    other => other.as_str().to_string(),
+                }),
                 error: record.error.as_ref().map(|e| crate::redact::scrub(e)),
             });
         }

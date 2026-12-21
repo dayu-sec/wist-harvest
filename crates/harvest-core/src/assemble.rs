@@ -207,7 +207,7 @@ pub fn build_snapshot(
     })
 }
 
-fn state_from_verification(ver: &TypeVerification) -> TypeState {
+pub(crate) fn state_from_verification(ver: &TypeVerification) -> TypeState {
     match ver.state {
         TypeCollectionState::Complete => TypeState::complete(),
         TypeCollectionState::Partial => TypeState {
