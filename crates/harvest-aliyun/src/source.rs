@@ -28,7 +28,9 @@ use harvest_core::spool::{Manifest, Spool};
 use serde_json::Value;
 
 use crate::client::{AliyunClient, ApiAction, ClientOptions, RetrySpec};
-use crate::readers::{MapContext, PageSpec, billing, eip, first_tier, instance, network, paginate};
+use crate::readers::{
+    MapContext, PageSpec, Pagination, billing, eip, first_tier, instance, network, paginate,
+};
 use crate::value::{as_str, inner_items};
 
 pub const DESCRIBE_REGIONS: ApiAction = ApiAction {
@@ -257,7 +259,7 @@ impl AliyunSource {
             action: first_tier::DESCRIBE_CENS,
             outer_key: first_tier::CEN_OUTER_KEY,
             inner_key: first_tier::CEN_INNER_KEY,
-            max_page_size: 50,
+            pagination: Pagination::PageNumber { max_page_size: 50 },
             extra_params: Vec::new(),
         };
         let mut raw_cens: Vec<Value> = Vec::new();
@@ -290,7 +292,7 @@ impl AliyunSource {
                 action: first_tier::DESCRIBE_CEN_ATTACHED_CHILD_INSTANCES,
                 outer_key: first_tier::CEN_ATTACHED_CHILD_OUTER_KEY,
                 inner_key: first_tier::CEN_ATTACHED_CHILD_INNER_KEY,
-                max_page_size: 50,
+                pagination: Pagination::PageNumber { max_page_size: 50 },
                 extra_params: vec![("CenId".to_string(), cen_id.clone())],
             };
             let att_stat = paginate(
@@ -457,7 +459,7 @@ impl Source for AliyunSource {
                     action: instance::DESCRIBE_INSTANCES,
                     outer_key: instance::OUTER_KEY,
                     inner_key: instance::INNER_KEY,
-                    max_page_size: 100,
+                    pagination: Pagination::PageNumber { max_page_size: 100 },
                     extra_params: Vec::new(),
                 };
                 paginate(
@@ -475,7 +477,9 @@ impl Source for AliyunSource {
                     action: eip::DESCRIBE_EIP_ADDRESSES,
                     outer_key: eip::OUTER_KEY,
                     inner_key: eip::INNER_KEY,
-                    max_page_size: eip::MAX_PAGE_SIZE,
+                    pagination: Pagination::PageNumber {
+                        max_page_size: eip::MAX_PAGE_SIZE,
+                    },
                     extra_params: Vec::new(),
                 };
                 paginate(
@@ -493,7 +497,9 @@ impl Source for AliyunSource {
                     action: network::DESCRIBE_VPCS,
                     outer_key: network::VPC_OUTER_KEY,
                     inner_key: network::VPC_INNER_KEY,
-                    max_page_size: network::MAX_PAGE_SIZE,
+                    pagination: Pagination::PageNumber {
+                        max_page_size: network::MAX_PAGE_SIZE,
+                    },
                     extra_params: Vec::new(),
                 };
                 paginate(
@@ -511,7 +517,9 @@ impl Source for AliyunSource {
                     action: network::DESCRIBE_VSWITCHES,
                     outer_key: network::VSWITCH_OUTER_KEY,
                     inner_key: network::VSWITCH_INNER_KEY,
-                    max_page_size: network::MAX_PAGE_SIZE,
+                    pagination: Pagination::PageNumber {
+                        max_page_size: network::MAX_PAGE_SIZE,
+                    },
                     extra_params: Vec::new(),
                 };
                 paginate(
@@ -529,7 +537,13 @@ impl Source for AliyunSource {
                     action: first_tier::DESCRIBE_NETWORK_INTERFACES,
                     outer_key: first_tier::NETWORK_INTERFACE_OUTER_KEY,
                     inner_key: first_tier::NETWORK_INTERFACE_INNER_KEY,
-                    max_page_size: 100,
+                    pagination: Pagination::Token {
+                        token_param: "NextToken",
+                        size_param: "MaxResults",
+                        next_token_key: "NextToken",
+                        min_page_size: 10,
+                        max_page_size: 500,
+                    },
                     extra_params: Vec::new(),
                 };
                 paginate(
@@ -544,10 +558,16 @@ impl Source for AliyunSource {
             }
             AssetType::VpcPeering => {
                 let spec = PageSpec {
-                    action: first_tier::DESCRIBE_VPC_PEER_CONNECTIONS,
+                    action: first_tier::LIST_VPC_PEER_CONNECTIONS,
                     outer_key: first_tier::VPC_PEER_CONNECTION_OUTER_KEY,
                     inner_key: first_tier::VPC_PEER_CONNECTION_INNER_KEY,
-                    max_page_size: 50,
+                    pagination: Pagination::Token {
+                        token_param: "NextToken",
+                        size_param: "MaxResults",
+                        next_token_key: "NextToken",
+                        min_page_size: 1,
+                        max_page_size: 100,
+                    },
                     extra_params: Vec::new(),
                 };
                 paginate(
@@ -565,7 +585,7 @@ impl Source for AliyunSource {
                     action: first_tier::DESCRIBE_SECURITY_GROUPS,
                     outer_key: first_tier::SECURITY_GROUP_OUTER_KEY,
                     inner_key: first_tier::SECURITY_GROUP_INNER_KEY,
-                    max_page_size: 100,
+                    pagination: Pagination::PageNumber { max_page_size: 100 },
                     extra_params: Vec::new(),
                 };
                 paginate(
@@ -583,7 +603,7 @@ impl Source for AliyunSource {
                     action: first_tier::DESCRIBE_NAT_GATEWAYS,
                     outer_key: first_tier::NAT_GATEWAY_OUTER_KEY,
                     inner_key: first_tier::NAT_GATEWAY_INNER_KEY,
-                    max_page_size: 50,
+                    pagination: Pagination::PageNumber { max_page_size: 50 },
                     extra_params: Vec::new(),
                 };
                 paginate(
@@ -601,7 +621,7 @@ impl Source for AliyunSource {
                     action: first_tier::DESCRIBE_NETWORK_ACLS,
                     outer_key: first_tier::NETWORK_ACL_OUTER_KEY,
                     inner_key: first_tier::NETWORK_ACL_INNER_KEY,
-                    max_page_size: 50,
+                    pagination: Pagination::PageNumber { max_page_size: 50 },
                     extra_params: Vec::new(),
                 };
                 paginate(

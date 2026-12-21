@@ -277,16 +277,17 @@ fn inventory_handler(action: &str, body: &Value) -> Value {
         }),
         "DescribeVpcPeeringConnections" => json!({
             "TotalCount": 1,
-            "PeeringConnectionSet": [{
+            "PeerConnectionSet": [{
                 "PeeringConnectionId": "pcx-1",
                 "PeeringConnectionName": "peer-a",
-                "VpcId": "vpc-1",
+                "SourceVpcId": "vpc-1",
                 "PeerVpcId": "vpc-2",
-                "PeerUin": "1300000001",
-                "PeerRegion": "ap-shanghai",
+                "DestinationVpcId": "vpc-2",
+                "DestinationUin": "1300000001",
+                "DestinationRegion": "ap-shanghai",
                 "State": "ACTIVE",
                 "Bandwidth": 100,
-                "CreatedTime": "2026-10-01 10:00:00"
+                "CreateTime": "2026-10-01 10:00:00"
             }],
             "RequestId": "req-peering"
         }),

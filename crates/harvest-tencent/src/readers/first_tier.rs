@@ -7,7 +7,7 @@ use harvest_core::model::{
     CloudNetwork, CloudNetworkAttachment, NatGateway, NetworkAcl, NetworkInterface,
     NetworkInterfacePrivateIp, Presence, RulesState, SecurityGroup, VpcPeering,
 };
-use harvest_core::time::{cloud_time_presence, presence_non_empty};
+use harvest_core::time::cloud_time_presence;
 use serde_json::{Map, Value};
 
 use super::{MapContext, required_id};
@@ -57,7 +57,7 @@ pub const DESCRIBE_NAT_GATEWAYS: ApiAction = ApiAction {
 };
 
 pub const NETWORK_INTERFACE_SET_KEY: &str = "NetworkInterfaceSet";
-pub const PEERING_CONNECTION_SET_KEY: &str = "PeeringConnectionSet";
+pub const PEERING_CONNECTION_SET_KEY: &str = "PeerConnectionSet";
 pub const CCN_SET_KEY: &str = "CcnSet";
 pub const CCN_ATTACHED_INSTANCE_SET_KEY: &str = "InstanceSet";
 pub const SECURITY_GROUP_SET_KEY: &str = "SecurityGroupSet";
@@ -272,22 +272,32 @@ pub fn map_vpc_peering(
         resource_name: name,
         region: ctx.region.to_string(),
         region_name: ctx.region_name.to_string(),
-        vpc_id: presence_str(obj, "VpcId"),
-        vpc_account_id: if ctx.account_id.is_empty() {
-            Presence::Absent
-        } else {
-            Presence::Present(ctx.account_id.to_string())
+        vpc_id: presence_str_any(obj, &["SourceVpcId", "VpcId"]),
+        vpc_account_id: {
+            let reported = presence_str_any(obj, &["SourceUin", "SourceAccountId"]);
+            if reported.is_absent() && !ctx.account_id.is_empty() {
+                Presence::Present(ctx.account_id.to_string())
+            } else {
+                reported
+            }
         },
-        vpc_region: presence_non_empty(Some(ctx.region)),
-        peer_vpc_id: presence_str(obj, "PeerVpcId"),
-        peer_account_id: presence_str_any(obj, &["PeerUin", "PeerAccountId"]),
-        peer_region: presence_str_any(obj, &["PeerRegion", "PeerRegionName"]),
+        vpc_region: {
+            let reported = presence_str_any(obj, &["SourceRegion"]);
+            if reported.is_absent() {
+                Presence::Present(ctx.region.to_string())
+            } else {
+                reported
+            }
+        },
+        peer_vpc_id: presence_str_any(obj, &["DestinationVpcId", "PeerVpcId"]),
+        peer_account_id: presence_str_any(obj, &["DestinationUin", "PeerUin", "PeerAccountId"]),
+        peer_region: presence_str_any(obj, &["DestinationRegion", "PeerRegion", "PeerRegionName"]),
         status: presence_str_any(obj, &["State", "Status"]),
         bandwidth_mbps: presence_i64(obj, "Bandwidth"),
         description: presence_str_any(obj, &["PeeringConnectionDescription", "Description"]),
         created_time: cloud_time_presence(
-            as_str_opt(obj.get("CreatedTime")).as_deref(),
-            "VpcPeering.CreatedTime",
+            as_str_opt(obj.get("CreateTime").or_else(|| obj.get("CreatedTime"))).as_deref(),
+            "VpcPeering.CreateTime",
         ),
         rules_state: RulesState::not_applicable(),
     })
@@ -535,15 +545,17 @@ mod tests {
         let value = json!({
             "PeeringConnectionId": "pcx-1",
             "PeeringConnectionName": "peer-a",
-            "VpcId": "vpc-1",
+            "SourceVpcId": "vpc-1",
             "PeerVpcId": "vpc-2",
-            "PeerUin": "1300000001",
-            "PeerRegion": "ap-shanghai",
+            "DestinationVpcId": "vpc-2",
+            "DestinationUin": "1300000001",
+            "DestinationRegion": "ap-shanghai",
             "State": "ACTIVE",
             "Bandwidth": 100,
-            "CreatedTime": "2026-10-01 10:00:00"
+            "CreateTime": "2026-10-01 10:00:00"
         });
         let peering = map_vpc_peering(value.as_object().unwrap(), &ctx()).unwrap();
+        assert_eq!(peering.vpc_id, Presence::Present("vpc-1".into()));
         assert_eq!(
             peering.vpc_account_id,
             Presence::Present("1300000000".into())
@@ -552,6 +564,7 @@ mod tests {
             peering.peer_account_id,
             Presence::Present("1300000001".into())
         );
+        assert_eq!(peering.peer_region, Presence::Present("ap-shanghai".into()));
         assert_eq!(peering.bandwidth_mbps, Presence::Present(100));
 
         let attachment = json!({

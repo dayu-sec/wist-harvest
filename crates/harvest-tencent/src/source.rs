@@ -336,6 +336,7 @@ impl TencentSource {
             action: network::DESCRIBE_NETWORK_ACLS,
             set_key: network::NETWORK_ACL_SET_KEY,
             limit_as_string: false,
+            max_page_size: 100,
             extra_body: None,
         };
         let mut by_subnet = BTreeMap::new();
@@ -374,6 +375,7 @@ impl TencentSource {
             action: first_tier::DESCRIBE_CCNS,
             set_key: first_tier::CCN_SET_KEY,
             limit_as_string: false,
+            max_page_size: 100,
             extra_body: None,
         };
         let mut raw_ccns: Vec<serde_json::Value> = Vec::new();
@@ -407,6 +409,7 @@ impl TencentSource {
                 action: first_tier::DESCRIBE_CCN_ATTACHED_INSTANCES,
                 set_key: first_tier::CCN_ATTACHED_INSTANCE_SET_KEY,
                 limit_as_string: false,
+                max_page_size: 100,
                 extra_body: Some(json!({ "CcnId": ccn_id })),
             };
             let att_stat = paginate(
@@ -568,6 +571,7 @@ impl Source for TencentSource {
                     action: cvm::DESCRIBE_INSTANCES,
                     set_key: cvm::SET_KEY,
                     limit_as_string: false,
+                    max_page_size: 100,
                     extra_body: None,
                 };
                 paginate(
@@ -596,6 +600,7 @@ impl Source for TencentSource {
                     action: eip::DESCRIBE_ADDRESSES,
                     set_key: eip::SET_KEY,
                     limit_as_string: false,
+                    max_page_size: 100,
                     extra_body,
                 };
                 paginate(
@@ -614,6 +619,7 @@ impl Source for TencentSource {
                     set_key: network::VPC_SET_KEY,
                     // 沿用既有实现：VPC 分页用字符串形式的 Limit/Offset。
                     limit_as_string: true,
+                    max_page_size: 100,
                     extra_body: None,
                 };
                 paginate(
@@ -632,6 +638,7 @@ impl Source for TencentSource {
                     action: network::DESCRIBE_SUBNETS,
                     set_key: network::SUBNET_SET_KEY,
                     limit_as_string: true,
+                    max_page_size: 100,
                     extra_body: None,
                 };
                 paginate(
@@ -653,6 +660,7 @@ impl Source for TencentSource {
                     action: first_tier::DESCRIBE_NETWORK_INTERFACES,
                     set_key: first_tier::NETWORK_INTERFACE_SET_KEY,
                     limit_as_string: false,
+                    max_page_size: 100,
                     extra_body: None,
                 };
                 paginate(
@@ -670,6 +678,7 @@ impl Source for TencentSource {
                     action: first_tier::DESCRIBE_VPC_PEERING_CONNECTIONS,
                     set_key: first_tier::PEERING_CONNECTION_SET_KEY,
                     limit_as_string: false,
+                    max_page_size: 50,
                     extra_body: None,
                 };
                 paginate(
@@ -686,7 +695,8 @@ impl Source for TencentSource {
                 let spec = PageSpec {
                     action: first_tier::DESCRIBE_SECURITY_GROUPS,
                     set_key: first_tier::SECURITY_GROUP_SET_KEY,
-                    limit_as_string: false,
+                    limit_as_string: true,
+                    max_page_size: 100,
                     extra_body: None,
                 };
                 paginate(
@@ -704,6 +714,7 @@ impl Source for TencentSource {
                     action: first_tier::DESCRIBE_NAT_GATEWAYS,
                     set_key: first_tier::NAT_GATEWAY_SET_KEY,
                     limit_as_string: false,
+                    max_page_size: 100,
                     extra_body: None,
                 };
                 paginate(
@@ -721,6 +732,7 @@ impl Source for TencentSource {
                     action: network::DESCRIBE_NETWORK_ACLS,
                     set_key: network::NETWORK_ACL_SET_KEY,
                     limit_as_string: false,
+                    max_page_size: 100,
                     extra_body: None,
                 };
                 paginate(

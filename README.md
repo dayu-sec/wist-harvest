@@ -25,8 +25,8 @@ wist-harvest ──DSNAP 快照帧（schema=atlas.in.inventory.v1）──► wa
 | `EIP` | `vpc.DescribeAddresses` | `ec2.DescribeAddresses` | `vpc.DescribeEipAddresses` | 腾讯云**每地域 2 道**（`wanip`/`all`）按 `AddressId` 去重；AWS/阿里云 1 道 |
 | `VPC` | `vpc.DescribeVpcs` | `ec2.DescribeVpcs` | `vpc.DescribeVpcs` | 腾讯云 `Limit`/`Offset` 用字符串形式；阿里云 `PageSize` 上限 50 |
 | `SUB_NET` | `vpc.DescribeSubnets`（另调 `vpc.DescribeNetworkAcls` 补 `NetworkAclId`） | `ec2.DescribeSubnets` | `vpc.DescribeVSwitches` | 阿里云 `PageSize` 上限 50；腾讯云子网响应未带 `NetworkAclId` 时用 ACL 的 `SubnetSet` 兜底 |
-| `NETWORK_INTERFACE` | `vpc.DescribeNetworkInterfaces` | — | `vpc.DescribeNetworkInterfaces` | 阿里云 `PageSize` 上限 100 |
-| `VPC_PEERING` | `vpc.DescribeVpcPeeringConnections` | — | `vpc.DescribeVpcPeerConnections` | 阿里云 `PageSize` 上限 50 |
+| `NETWORK_INTERFACE` | `vpc.DescribeNetworkInterfaces` | — | `ecs.DescribeNetworkInterfaces` | 阿里云走 `NextToken`/`MaxResults`（10~500） |
+| `VPC_PEERING` | `vpc.DescribeVpcPeeringConnections` | — | `vpcpeer.ListVpcPeerConnections` | 阿里云走 `NextToken`/`MaxResults`（1~100） |
 | `CLOUD_NETWORK` | `vpc.DescribeCcns` + `vpc.DescribeCcnAttachedInstances` | — | `cbn.DescribeCens` + `cbn.DescribeCenAttachedChildInstances` | 账号级全局资源（`region = "global"`），每轮只采一次；关联实例嵌套到行内 |
 | `SECURITY_GROUP` | `vpc.DescribeSecurityGroups` | — | `ecs.DescribeSecurityGroups` | 仅对象与绑定；规则明细后置（`rules_state = not_collected`，`ingress`/`egress`） |
 | `NAT_GATEWAY` | `vpc.DescribeNatGateways` | — | `vpc.DescribeNatGateways` | 阿里云 `PageSize` 上限 50；规则明细后置（`snat`/`dnat`） |

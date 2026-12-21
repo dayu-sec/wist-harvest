@@ -6,7 +6,7 @@
 ## 0. 快速清单
 
 1. 建一个 RAM 用户，**只开 OpenAPI 调用访问**，不要控制台登录；
-2. 挂 `AliyunECSReadOnlyAccess` + `AliyunVPCReadOnlyAccess` + `AliyunBSSReadOnlyAccess`；采云企业网（CEN）时再加 `AliyunCBNReadOnlyAccess`（控制台没有该策略就用 §3.3 自定义策略里的 `cbn:*` 两条）；
+2. 挂 `AliyunECSReadOnlyAccess` + `AliyunVPCReadOnlyAccess` + `AliyunBSSReadOnlyAccess`；采云企业网（CEN）时再加 `AliyunCBNReadOnlyAccess`（控制台没有该策略就用 §3.3 自定义策略里的 `cbn:*` 两条）；对等连接使用 `vpc:ListVpcPeerConnections`，若系统策略未覆盖需在自定义策略里补上；
 3. **建完立刻核对**：`aliyun ram ListPoliciesForUser --UserName <u>` 必须看到上述策略（新账号默认**零策略**）；
 4. 把 AccessKey 写进 `.wist/sec-value.yml` 的 `ali_secretid` / `ali_secretkey`；
 5. 数据源写 `vendor = "ALIYUN"`、`source_code = "aliyun-prod"`；
@@ -28,8 +28,8 @@
 | `EIP` | `vpc.DescribeEipAddresses` | `vpc:DescribeEipAddresses` |
 | `VPC` | `vpc.DescribeVpcs` | `vpc:DescribeVpcs` |
 | `SUB_NET` | `vpc.DescribeVSwitches` | `vpc:DescribeVSwitches` |
-| `NETWORK_INTERFACE` | `vpc.DescribeNetworkInterfaces` | `vpc:DescribeNetworkInterfaces` |
-| `VPC_PEERING` | `vpc.DescribeVpcPeerConnections` | `vpc:DescribeVpcPeerConnections` |
+| `NETWORK_INTERFACE` | `ecs.DescribeNetworkInterfaces` | `ecs:DescribeNetworkInterfaces` |
+| `VPC_PEERING` | `vpcpeer.ListVpcPeerConnections` | `vpc:ListVpcPeerConnections` |
 | `CLOUD_NETWORK` | `cbn.DescribeCens` + `cbn.DescribeCenAttachedChildInstances` | `cbn:DescribeCens`、`cbn:DescribeCenAttachedChildInstances` |
 | `SECURITY_GROUP` | `ecs.DescribeSecurityGroups` | `ecs:DescribeSecurityGroups` |
 | `NAT_GATEWAY` | `vpc.DescribeNatGateways` | `vpc:DescribeNatGateways` |
@@ -98,7 +98,7 @@ aliyun ram ListAccessKeys --UserName harvest-readonly-<site>
 | 策略 | 覆盖 |
 | --- | --- |
 | `AliyunECSReadOnlyAccess` | ECS 实例、地域、安全组 |
-| `AliyunVPCReadOnlyAccess` | EIP / VPC / 交换机 / ENI / 对等连接 / NAT 网关 / 网络 ACL |
+| `AliyunVPCReadOnlyAccess` | EIP / VPC / 交换机 / 对等连接 / NAT 网关 / 网络 ACL（ENI 在 ECS 域，由 `AliyunECSReadOnlyAccess` 覆盖） |
 | `AliyunCBNReadOnlyAccess` | 云企业网 CEN（`cbn:DescribeCens` / `cbn:DescribeCenAttachedChildInstances`；若控制台无此策略，用 §3.3 自定义策略里的 `cbn:*` 两条） |
 | `AliyunBSSReadOnlyAccess` | 账单（只有 `cost` 需要） |
 
@@ -127,12 +127,12 @@ aliyun ram AttachPolicyToUser --PolicyType System \
       "Action": [
         "ecs:DescribeRegions",
         "ecs:DescribeInstances",
+        "ecs:DescribeNetworkInterfaces",
         "ecs:DescribeSecurityGroups",
         "vpc:DescribeEipAddresses",
         "vpc:DescribeVpcs",
         "vpc:DescribeVSwitches",
-        "vpc:DescribeNetworkInterfaces",
-        "vpc:DescribeVpcPeerConnections",
+        "vpc:ListVpcPeerConnections",
         "vpc:DescribeNatGateways",
         "vpc:DescribeNetworkAcls",
         "cbn:DescribeCens",
@@ -259,8 +259,8 @@ aliyun ecs DescribeSecurityGroups --RegionId cn-hangzhou --PageSize 1
 aliyun vpc DescribeEipAddresses --RegionId cn-hangzhou --PageSize 1
 aliyun vpc DescribeVpcs --RegionId cn-hangzhou --PageSize 1
 aliyun vpc DescribeVSwitches --RegionId cn-hangzhou --PageSize 1
-aliyun vpc DescribeNetworkInterfaces --RegionId cn-hangzhou --PageSize 1
-aliyun vpc DescribeVpcPeerConnections --RegionId cn-hangzhou --PageSize 1
+aliyun ecs DescribeNetworkInterfaces --RegionId cn-hangzhou --MaxResults 10
+aliyun vpcpeer ListVpcPeerConnections --RegionId cn-hangzhou --MaxResults 1
 aliyun vpc DescribeNatGateways --RegionId cn-hangzhou --PageSize 1
 aliyun vpc DescribeNetworkAcls --RegionId cn-hangzhou --PageSize 1
 # CEN 是账号级全局接口；DescribeCenAttachedChildInstances 需要 --CenId

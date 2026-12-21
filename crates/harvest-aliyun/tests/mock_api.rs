@@ -4,7 +4,7 @@
 //!
 //! 1. RPC 请求必须带签名与 `SignatureMethod=HMAC-SHA256`（不是裸查询串）；
 //! 2. `DescribeVpcs` / `DescribeVSwitches` 的 `PageSize` 上限是 50，
-//!    配置写 100 也必须夹到 50；
+//!    配置写 100 也必须夹到 50；token 分页接口必须沿着 `NextToken` 取下一页；
 //! 3. 分页总数不一致 → `Aborted` 且数据平面零帧；
 //! 4. `regions="auto"` + 四类资产全采才允许声明账号级覆盖。
 
@@ -246,7 +246,7 @@ fn inventory_handler(action: &str, params: &Value) -> Value {
         "DescribeNetworkInterfaces" => json!({
             "RequestId": "req-enis",
             "TotalCount": 1,
-            "NetworkInterfaces": {"NetworkInterface": [{
+            "NetworkInterfaceSets": {"NetworkInterfaceSet": [{
                 "NetworkInterfaceId": "eni-1",
                 "NetworkInterfaceName": "primary-eni",
                 "VpcId": "vpc-1",
@@ -263,20 +263,23 @@ fn inventory_handler(action: &str, params: &Value) -> Value {
                 "SecurityGroupIds": {"SecurityGroupId": ["sg-1"]}
             }]}
         }),
-        "DescribeVpcPeerConnections" => json!({
+        "ListVpcPeerConnections" => json!({
             "RequestId": "req-peering",
             "TotalCount": 1,
-            "VpcPeerConnections": {"VpcPeerConnection": [{
-                "VpcPeerConnectionId": "pcx-1",
+            "MaxResults": 100,
+            "VpcPeerConnects": [{
+                "InstanceId": "pcc-1",
                 "Name": "peer-a",
-                "VpcId": "vpc-1",
-                "AcceptingVpcId": "vpc-2",
+                "Vpc": {"VpcId": "vpc-1"},
+                "AcceptingVpc": {"VpcId": "vpc-2"},
+                "RegionId": "cn-hangzhou",
                 "AcceptingRegionId": "cn-shanghai",
-                "AcceptingAliUid": "1234567891",
+                "OwnerId": 1234567890,
+                "AcceptingOwnerUid": 1234567891,
                 "Status": "Activated",
                 "Bandwidth": 100,
                 "GmtCreate": "2026-10-01T10:00:00Z"
-            }]}
+            }]
         }),
         "DescribeCens" => json!({
             "RequestId": "req-cens",
@@ -729,7 +732,7 @@ async fn inventory_group_end_to_end() {
         "所有请求都必须签名"
     );
 
-    // 各接口的 PageSize：ECS/EIP 用 100，VPC/VSwitch 必须夹到 50。
+    // PageNumber 接口的 PageSize：ECS/EIP 用 100，VPC/VSwitch 必须夹到 50。
     let page_size = |action: &str| -> String {
         requests
             .iter()
@@ -750,16 +753,118 @@ async fn inventory_group_end_to_end() {
         "50",
         "VSwitch 接口上限是 50"
     );
-    assert_eq!(page_size("DescribeNetworkInterfaces"), "100");
-    assert_eq!(
-        page_size("DescribeVpcPeerConnections"),
-        "50",
-        "对等连接接口上限是 50"
-    );
     assert_eq!(page_size("DescribeSecurityGroups"), "100");
     assert_eq!(page_size("DescribeNatGateways"), "50");
     assert_eq!(page_size("DescribeNetworkAcls"), "50");
     assert_eq!(page_size("DescribeCens"), "50");
+
+    // token 接口用 MaxResults，不应再发已废弃的 PageNumber/PageSize。
+    let max_results = |action: &str| -> String {
+        requests
+            .iter()
+            .find(|request| request.action == action)
+            .map(|request| {
+                request.params["MaxResults"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string()
+            })
+            .unwrap_or_default()
+    };
+    assert_eq!(max_results("DescribeNetworkInterfaces"), "100");
+    assert_eq!(max_results("ListVpcPeerConnections"), "100");
+    assert!(
+        requests
+            .iter()
+            .all(|request| match request.action.as_str() {
+                "DescribeNetworkInterfaces" | "ListVpcPeerConnections" => {
+                    request.params.get("PageNumber").is_none()
+                        && request.params.get("PageSize").is_none()
+                }
+                _ => true,
+            }),
+        "token 分页接口不应发 PageNumber/PageSize"
+    );
+}
+
+#[tokio::test]
+async fn token_pagination_follows_next_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let handler: Handler = Arc::new(|action: &str, params: &Value| match action {
+        "GetCallerIdentity" => inventory_handler(action, params),
+        "ListVpcPeerConnections" => {
+            let token = params
+                .get("NextToken")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if token.is_empty() {
+                json!({
+                    "RequestId": "req-peering-1",
+                    "TotalCount": 2,
+                    "MaxResults": 100,
+                    "NextToken": "page-2",
+                    "VpcPeerConnects": [{
+                        "InstanceId": "pcc-1",
+                        "Name": "peer-a",
+                        "Vpc": {"VpcId": "vpc-1"},
+                        "AcceptingVpc": {"VpcId": "vpc-2"},
+                        "Status": "Activated"
+                    }]
+                })
+            } else {
+                assert_eq!(token, "page-2");
+                json!({
+                    "RequestId": "req-peering-2",
+                    "TotalCount": 2,
+                    "MaxResults": 100,
+                    "VpcPeerConnects": [{
+                        "InstanceId": "pcc-2",
+                        "Name": "peer-b",
+                        "Vpc": {"VpcId": "vpc-3"},
+                        "AcceptingVpc": {"VpcId": "vpc-4"},
+                        "Status": "Activated"
+                    }]
+                })
+            }
+        }
+        other => inventory_handler(other, params),
+    });
+    let mock = MockApi::spawn(handler).await;
+    let svc = service_config(&dir.path().join("spool"), &dir.path().join("state"));
+    let cfg = source_config_with_regions(
+        dir.path(),
+        &mock.base,
+        r#"["cn-hangzhou"]"#,
+        "[assets]\ncloud_host = false\neip = false\nvpc = false\nsubnet = false\nnetwork_interface = false\ncloud_network = false\nsecurity_group = false\nnat_gateway = false\nnetwork_acl = false\n",
+    );
+    let source = AliyunSource::init(cfg, &svc).await.expect("初始化");
+    let scope = source.scope();
+    let sink = RecordingSink::default();
+
+    let outcome = run_once(&svc, &scope, &source, &sink, &RunOptions::default()).await;
+    assert_eq!(outcome.state, RunState::Done, "{:?}", outcome.report.errors);
+
+    let frames = sink.frames.lock().unwrap();
+    let payload = body_of(&frames[0]);
+    let peerings = payload["assets"]["VPC_PEERING"].as_array().unwrap();
+    assert_eq!(peerings.len(), 2);
+    assert_eq!(peerings[0]["src_resource_id"], json!("pcc-1"));
+    assert_eq!(peerings[1]["src_resource_id"], json!("pcc-2"));
+    assert_eq!(peerings[1]["peer_vpc_id"], json!("vpc-4"));
+
+    let recorded = mock.requests();
+    let peer_calls: Vec<&RecordedRequest> = recorded
+        .iter()
+        .filter(|r| r.action == "ListVpcPeerConnections")
+        .collect();
+    assert_eq!(peer_calls.len(), 2, "应该按 NextToken 取两页");
+    assert!(
+        peer_calls[0].params.get("NextToken").is_none(),
+        "第一页不带 NextToken"
+    );
+    assert_eq!(peer_calls[1].params["NextToken"], json!("page-2"));
+    assert_eq!(peer_calls[0].params["MaxResults"], json!("100"));
+    assert_eq!(peer_calls[1].params["MaxResults"], json!("100"));
 }
 
 #[tokio::test]

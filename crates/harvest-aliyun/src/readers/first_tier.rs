@@ -18,14 +18,14 @@ use crate::value::{
 
 pub const DESCRIBE_NETWORK_INTERFACES: ApiAction = ApiAction {
     name: "DescribeNetworkInterfaces",
-    host: "vpc.aliyuncs.com",
-    version: "2016-04-28",
+    host: "ecs.aliyuncs.com",
+    version: "2014-05-26",
 };
 
-pub const DESCRIBE_VPC_PEER_CONNECTIONS: ApiAction = ApiAction {
-    name: "DescribeVpcPeerConnections",
-    host: "vpc.aliyuncs.com",
-    version: "2016-04-28",
+pub const LIST_VPC_PEER_CONNECTIONS: ApiAction = ApiAction {
+    name: "ListVpcPeerConnections",
+    host: "vpcpeer.aliyuncs.com",
+    version: "2022-01-01",
 };
 
 pub const DESCRIBE_CENS: ApiAction = ApiAction {
@@ -58,10 +58,11 @@ pub const DESCRIBE_NETWORK_ACLS: ApiAction = ApiAction {
     version: "2016-04-28",
 };
 
-pub const NETWORK_INTERFACE_OUTER_KEY: &str = "NetworkInterfaces";
-pub const NETWORK_INTERFACE_INNER_KEY: &str = "NetworkInterface";
-pub const VPC_PEER_CONNECTION_OUTER_KEY: &str = "VpcPeerConnections";
-pub const VPC_PEER_CONNECTION_INNER_KEY: &str = "VpcPeerConnection";
+pub const NETWORK_INTERFACE_OUTER_KEY: &str = "NetworkInterfaceSets";
+pub const NETWORK_INTERFACE_INNER_KEY: &str = "NetworkInterfaceSet";
+/// `ListVpcPeerConnections` 直接返回数组（没有内外层包装）。
+pub const VPC_PEER_CONNECTION_OUTER_KEY: &str = "VpcPeerConnects";
+pub const VPC_PEER_CONNECTION_INNER_KEY: &str = "VpcPeerConnects";
 pub const CEN_OUTER_KEY: &str = "Cens";
 pub const CEN_INNER_KEY: &str = "Cen";
 pub const CEN_ATTACHED_CHILD_OUTER_KEY: &str = "ChildInstances";
@@ -102,6 +103,40 @@ fn presence_str_any(obj: &Map<String, Value>, keys: &[&str]) -> Presence<String>
     }
 }
 
+/// 取值优先看嵌套对象（如 `Vpc.VpcId`），缺失时回退到平铺字段兼容旧接口。
+fn nested_presence_str(
+    obj: &Map<String, Value>,
+    outer: &str,
+    inner_key: &str,
+    fallback_keys: &[&str],
+) -> Presence<String> {
+    match obj.get(outer) {
+        Some(Value::Null) => return Presence::Null,
+        Some(Value::Object(inner)) => {
+            let value = presence_str(inner, inner_key);
+            if !value.is_absent() {
+                return value;
+            }
+        }
+        _ => {}
+    }
+    presence_str_any(obj, fallback_keys)
+}
+
+/// 公网 IP 可能直接挂在项上，也可能在 `AssociatedPublicIp` 对象里。
+fn associated_public_ip(obj: &Map<String, Value>, direct_keys: &[&str]) -> Presence<String> {
+    let direct = presence_str_any(obj, direct_keys);
+    if !direct.is_absent() {
+        return direct;
+    }
+    match obj.get("AssociatedPublicIp") {
+        None => Presence::Absent,
+        Some(Value::Null) => Presence::Null,
+        Some(Value::Object(inner)) => presence_str(inner, "PublicIpAddress"),
+        Some(value) => Presence::Present(as_str(Some(value))),
+    }
+}
+
 fn scaled_bool(raw: &str) -> bool {
     raw.trim().eq_ignore_ascii_case("primary") || raw.trim() == "true"
 }
@@ -128,11 +163,7 @@ fn map_private_ips(obj: &Map<String, Value>) -> Presence<Vec<NetworkInterfacePri
                             .unwrap_or_else(|| scaled_bool(&as_str(Some(value)))),
                     ),
                 };
-                let public_ip_address = match item.get("PublicIpAddress") {
-                    None => Presence::Absent,
-                    Some(Value::Null) => Presence::Null,
-                    Some(value) => Presence::Present(as_str(Some(value))),
-                };
+                let public_ip_address = associated_public_ip(item, &["PublicIpAddress"]);
                 Some(NetworkInterfacePrivateIp {
                     address,
                     is_primary,
@@ -158,7 +189,7 @@ fn map_private_ips(obj: &Map<String, Value>) -> Presence<Vec<NetworkInterfacePri
             _ => Presence::Absent,
         };
     }
-    let public_ip_address = presence_str_any(obj, &["PublicIpAddress", "PublicIp"]);
+    let public_ip_address = associated_public_ip(obj, &["PublicIpAddress", "PublicIp"]);
     Presence::Present(
         fallback
             .into_iter()
@@ -317,30 +348,43 @@ pub fn map_vpc_peering(
 ) -> Result<VpcPeering, HarvestError> {
     let id = {
         let primary = as_str(
-            obj.get("VpcPeerConnectionId")
-                .or_else(|| obj.get("PeerConnectionId"))
-                .or_else(|| obj.get("InstanceId")),
+            obj.get("InstanceId")
+                .or_else(|| obj.get("VpcPeerConnectionId"))
+                .or_else(|| obj.get("PeerConnectionId")),
         );
         if primary.trim().is_empty() {
             return Err(HarvestError::new(
                 harvest_core::ErrorClass::DataFormat,
-                format!(
-                    "{} 响应缺少 VpcPeerConnectionId",
-                    DESCRIBE_VPC_PEER_CONNECTIONS.name
-                ),
+                format!("{} 响应缺少 InstanceId", LIST_VPC_PEER_CONNECTIONS.name),
             )
-            .with_action(DESCRIBE_VPC_PEER_CONNECTIONS.name)
+            .with_action(LIST_VPC_PEER_CONNECTIONS.name)
             .with_region(ctx.region));
         }
         primary
     };
     let name = {
-        let name = as_str(
-            obj.get("VpcPeerConnectionName")
-                .or_else(|| obj.get("PeerConnectionName"))
-                .or_else(|| obj.get("Name")),
-        );
+        let name = as_str(first_present(
+            obj,
+            &["Name", "VpcPeerConnectionName", "PeerConnectionName"],
+        ));
         if name.is_empty() { id.clone() } else { name }
+    };
+
+    let vpc_account_id = {
+        let reported = presence_str_any(obj, &["OwnerId", "AliUid", "SourceAccountId"]);
+        if reported.is_absent() && !ctx.account_id.is_empty() {
+            Presence::Present(ctx.account_id.to_string())
+        } else {
+            reported
+        }
+    };
+    let vpc_region = {
+        let reported = presence_str_any(obj, &["RegionId", "SourceRegionId"]);
+        if reported.is_absent() {
+            presence_non_empty(Some(ctx.region))
+        } else {
+            reported
+        }
     };
 
     Ok(VpcPeering {
@@ -348,17 +392,24 @@ pub fn map_vpc_peering(
         resource_name: name,
         region: ctx.region.to_string(),
         region_name: ctx.region_name.to_string(),
-        vpc_id: presence_str(obj, "VpcId"),
-        vpc_account_id: if ctx.account_id.is_empty() {
-            Presence::Absent
-        } else {
-            Presence::Present(ctx.account_id.to_string())
-        },
-        vpc_region: presence_non_empty(Some(ctx.region)),
-        peer_vpc_id: presence_str_any(obj, &["AcceptingVpcId", "PeerVpcId"]),
+        vpc_id: nested_presence_str(obj, "Vpc", "VpcId", &["VpcId", "SourceVpcId"]),
+        vpc_account_id,
+        vpc_region,
+        peer_vpc_id: nested_presence_str(
+            obj,
+            "AcceptingVpc",
+            "VpcId",
+            &["AcceptingVpcId", "PeerVpcId"],
+        ),
         peer_account_id: presence_str_any(
             obj,
-            &["AcceptingAliUid", "AliUid", "PeerAccountId", "PeerAliUid"],
+            &[
+                "AcceptingOwnerUid",
+                "AcceptingAliUid",
+                "AliUid",
+                "PeerAccountId",
+                "PeerAliUid",
+            ],
         ),
         peer_region: presence_str_any(obj, &["AcceptingRegionId", "PeerRegionId", "PeerRegion"]),
         status: presence_str_any(obj, &["Status", "State"]),
@@ -366,7 +417,7 @@ pub fn map_vpc_peering(
         description: presence_str(obj, "Description"),
         created_time: cloud_time_presence(
             as_str_opt(first_present(obj, &["GmtCreate", "CreationTime"])).as_deref(),
-            "VpcPeering.CreationTime",
+            "VpcPeering.GmtCreate",
         ),
         rules_state: RulesState::not_applicable(),
     })
@@ -710,7 +761,11 @@ mod tests {
             "Description": "primary eni",
             "CreationTime": "2026-10-01T10:00:00Z",
             "PrivateIpSets": {"PrivateIpSet": [
-                {"PrivateIpAddress": "10.0.1.10", "Primary": true, "PublicIpAddress": "203.0.113.10"},
+                {
+                    "PrivateIpAddress": "10.0.1.10",
+                    "Primary": true,
+                    "AssociatedPublicIp": {"PublicIpAddress": "203.0.113.10"}
+                },
                 {"PrivateIpAddress": "10.0.1.11", "Primary": false}
             ]},
             "Ipv6Sets": {"Ipv6Set": [{"Ipv6Address": "2408::1"}]},
@@ -723,6 +778,10 @@ mod tests {
         assert_eq!(eni.subnet_id, Presence::Present("vsw-1".into()));
         assert_eq!(eni.is_primary, Presence::Present(true));
         assert_eq!(eni.private_ips.value().unwrap().len(), 2);
+        assert_eq!(
+            eni.private_ips.value().unwrap()[0].public_ip_address,
+            Presence::Present("203.0.113.10".into())
+        );
         assert_eq!(
             eni.ipv6_addresses.value().unwrap(),
             &vec!["2408::1".to_string()]
@@ -741,26 +800,33 @@ mod tests {
     #[test]
     fn maps_peering_and_cen_attachment() {
         let value = json!({
-            "VpcPeerConnectionId": "pcx-1",
+            "InstanceId": "pcc-1",
             "Name": "peer-a",
-            "VpcId": "vpc-1",
-            "AcceptingVpcId": "vpc-2",
+            "Vpc": {"VpcId": "vpc-1"},
+            "AcceptingVpc": {"VpcId": "vpc-2"},
+            "RegionId": "cn-hangzhou",
             "AcceptingRegionId": "cn-shanghai",
-            "AcceptingAliUid": "1234567891",
+            "OwnerId": 1234567890,
+            "AcceptingOwnerUid": 1234567891,
             "Status": "Activated",
             "Bandwidth": 100,
             "GmtCreate": "2026-10-01T10:00:00Z"
         });
         let peering = map_vpc_peering(value.as_object().unwrap(), &ctx()).unwrap();
+        assert_eq!(peering.src_resource_id, "pcc-1");
+        assert_eq!(peering.resource_name, "peer-a");
+        assert_eq!(peering.vpc_id, Presence::Present("vpc-1".into()));
         assert_eq!(
             peering.vpc_account_id,
             Presence::Present("1234567890".into())
         );
+        assert_eq!(peering.vpc_region, Presence::Present("cn-hangzhou".into()));
         assert_eq!(peering.peer_vpc_id, Presence::Present("vpc-2".into()));
         assert_eq!(
             peering.peer_account_id,
             Presence::Present("1234567891".into())
         );
+        assert_eq!(peering.peer_region, Presence::Present("cn-shanghai".into()));
 
         let attachment = json!({
             "ChildInstanceId": "vpc-2",

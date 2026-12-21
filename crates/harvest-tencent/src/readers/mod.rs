@@ -32,6 +32,8 @@ pub struct PageSpec {
     pub set_key: &'static str,
     /// `Limit`/`Offset` 是否用字符串形式提交。
     pub limit_as_string: bool,
+    /// 该接口允许的最大 `Limit`；配置只能收紧、不能超限。
+    pub max_page_size: u64,
     /// 附加的请求体字段（如 EIP 的 `Filters`）。
     pub extra_body: Option<Value>,
 }
@@ -77,11 +79,12 @@ where
         };
 
         let mut body = Map::new();
+        let limit = self.page_size.min(self.spec.max_page_size).max(1);
         if self.spec.limit_as_string {
-            body.insert("Limit".into(), json!(self.page_size.to_string()));
+            body.insert("Limit".into(), json!(limit.to_string()));
             body.insert("Offset".into(), json!(offset.to_string()));
         } else {
-            body.insert("Limit".into(), json!(self.page_size));
+            body.insert("Limit".into(), json!(limit));
             body.insert("Offset".into(), json!(offset));
         }
         if let Some(extra) = &self.spec.extra_body
