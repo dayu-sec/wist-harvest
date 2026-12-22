@@ -3,6 +3,11 @@
 本文件记录 `wist-harvest` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.12.1-alpha] - 2026-12-22
+
+- **修复镜像发布标签**：单架构构建改为只按 digest 推送，多架构 tag 统一由 manifest job 创建；
+  不再发布 `vX.Y.Z-amd64` / `vX.Y.Z-arm64` 单架构 tag，避免制品分发按 semver 误选架构 tag。
+
 ## [0.12.0-alpha] - 2026-12-22
 
 - **第一梯队网络对象采集**：腾讯云与阿里云新增 ENI、VPC 对等连接、云联网（CCN/CEN）、
