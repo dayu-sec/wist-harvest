@@ -104,21 +104,16 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # 单平台 tag 带架构后缀（`:v0.1.0-alpha-amd64`）；最终 tag 由 manifest job 合并出来。
-      - name: Compute image tags
-        id: meta
-        run: |
-          printf 'tags<<__EOF__\n%s\n__EOF__\n' \
-            "ghcr.io/${{ github.repository }}:${{ github.ref_name }}-${{ matrix.arch }}" \
-            >> "$GITHUB_OUTPUT"
-
-      - name: Build and push
+      # **不要推 `${ref}-${arch}` tag**：wist-hub poller 的 `latest_only` 按 semver 排序，
+      # `v0.12.0-alpha-arm64` 会被判成比 `v0.12.0-alpha` 更高，导致正式多架构 tag
+      # 永远不被同步。单平台镜像只按 digest 推送，最终 tag 由 manifest job 统一创建。
+      - name: Build and push to ghcr by digest
+        id: ghcr
         uses: docker/build-push-action@v7
         with:
           context: docker
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
           platforms: ${{ matrix.platform }}
+          outputs: type=image,name=ghcr.io/${{ github.repository }},push-by-digest=true,push=true
           # 关掉 provenance：合并 manifest 时它只会多出 `unknown/unknown` 条目。
           provenance: false
           # `mode=min`（默认）：单镜像就三层，`max` 会把基础镜像层也导出到 gha cache，
@@ -126,6 +121,21 @@ jobs:
           # 就是这么撞出来的。按架构分 scope，避免两个 job 互相覆盖。
           cache-from: type=gha,scope=wist-harvest-${{ matrix.arch }}
           cache-to: type=gha,mode=min,scope=wist-harvest-${{ matrix.arch }}
+
+      - name: Export digest
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/digests
+          ghcr="${{ steps.ghcr.outputs.digest }}"
+          [ -n "${ghcr}" ] || { echo "::error::build-push 没有返回 digest"; exit 1; }
+          printf '%s' "${ghcr#sha256:}" > "/tmp/digests/ghcr-${{ matrix.arch }}"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: digests-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
 
       # **镜像必须能起来一次**：distroless + glibc 的经典翻车是「构建成功、容器起不来」
       # （缺 `libgcc_s.so.1` / glibc 版本不够，退出码 127）。这一类错误在构建阶段看不见，
@@ -135,7 +145,8 @@ jobs:
         if: matrix.arch == 'amd64'
         run: |
           set -euo pipefail
-          image="ghcr.io/${{ github.repository }}:${{ github.ref_name }}-${{ matrix.arch }}"
+          image="ghcr.io/${{ github.repository }}@${{ steps.ghcr.outputs.digest }}"
+          docker pull "${image}"
           docker run --rm "${image}" --version
           # 再验一次「没有配置时 diagnose 会明确失败」—— 后者是容器 healthcheck 的语义，
           # 不能是 0（否则「配置坏了」会被当成健康）。
@@ -145,15 +156,23 @@ jobs:
           fi
           echo "ok: 镜像可执行，且缺配置时 diagnose 非 0"
 
-  # 3. 把两个单平台镜像合并成 manifest list（最终 tag / latest 在这里产生）
+  # 3. 把两个单平台 digest 合并成 manifest list（最终 tag / latest 在这里产生）
   manifest:
-    name: Merge manifest list
+    name: Compose multi-arch manifest
     needs: [docker]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
       packages: write
     steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: digests-*
+          path: /tmp/digests
+          merge-multiple: true
+
       - uses: docker/setup-buildx-action@v4
 
       - uses: docker/login-action@v4
@@ -162,28 +181,44 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Create manifest lists
+      - name: Compute image tags
+        id: meta
+        run: |
+          # 预发布 tag 只推该 tag，**不覆盖 :latest**。
+          ghcr="ghcr.io/${{ github.repository }}"
+          ghcr_tags="${ghcr}:${{ github.ref_name }}"
+          case "${{ github.ref_name }}" in
+            *-*) ;;
+            *) ghcr_tags="$(printf '%s\n%s' "$ghcr_tags" "$ghcr:latest")" ;;
+          esac
+          printf 'ghcr_tags<<__EOF__\n%s\n__EOF__\n' "$ghcr_tags" >> "$GITHUB_OUTPUT"
+
+      - name: Verify per-arch digests
         run: |
           set -euo pipefail
-          ref="${{ github.ref_name }}"
+          ghcr="ghcr.io/${{ github.repository }}"
+          for f in /tmp/digests/ghcr-*; do
+            docker buildx imagetools inspect "${ghcr}@sha256:$(cat "$f")" > /dev/null
+          done
+          [ "$(find /tmp/digests -name 'ghcr-*' | wc -l | tr -d ' ')" -eq 2 ] || { echo "::error::期望 2 个 ghcr digest"; exit 1; }
 
-          merge() {
-            local repo="$1"
-            docker buildx imagetools create -t "${repo}:${ref}" \
-              "${repo}:${ref}-amd64" "${repo}:${ref}-arm64"
-            # 预发布 tag（`-alpha` / `-beta` / `-rc`）**不覆盖 :latest**：
-            # 否则 :latest 会指向预发布产物。注意 on.push.tags 的 `v*.*.*`
-            # 也会匹配 `v0.1.3-alpha`，不能指望触发条件区分。
-            case "${ref}" in
-              *-*) ;;
-              *)
-                docker buildx imagetools create -t "${repo}:latest" \
-                  "${repo}:${ref}-amd64" "${repo}:${ref}-arm64"
-                ;;
-            esac
-          }
-
-          merge "ghcr.io/${{ github.repository }}"
+      - name: Create ghcr multi-arch manifest
+        env:
+          TAGS: ${{ steps.meta.outputs.ghcr_tags }}
+        run: |
+          set -euo pipefail
+          args=()
+          while IFS= read -r tag; do
+            [ -n "$tag" ] && args+=(-t "$tag")
+          done <<< "$TAGS"
+          sources=()
+          for f in /tmp/digests/ghcr-*; do
+            sources+=("ghcr.io/${{ github.repository }}@sha256:$(cat "$f")")
+          done
+          docker buildx imagetools create "${args[@]}" "${sources[@]}"
+          while IFS= read -r tag; do
+            [ -n "$tag" ] && docker buildx imagetools inspect "$tag"
+          done <<< "$TAGS"
 
   # 4. 发布 tarball 到 GitHub Release
   release:
