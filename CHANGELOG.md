@@ -3,6 +3,17 @@
 本文件记录 `wist-harvest` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.12.0-alpha] - 2026-12-22
+
+- **第一梯队网络对象采集**：腾讯云与阿里云新增 ENI、VPC 对等连接、云联网（CCN/CEN）、
+  安全组、NAT 网关、网络 ACL 与全局 `CLOUD_NETWORK` 采集；支持类型级 `partial` 成功语义，
+  单类型权限不足或失败不再拖垮整轮库存。
+- **运行报告与规模护栏**：运行报告体现类型级状态与失败类别；新增 `max_hosts` 规模护栏；
+  补齐两云账号权限文档与示例配置。
+- **两云真实 API 对齐**：修正腾讯云对等连接响应字段与分页 `Limit` 夹紧；阿里云 ENI 改走
+  ECS `DescribeNetworkInterfaces`、对等连接改走 `VpcPeer ListVpcPeerConnections`
+  （`NextToken` / `MaxResults` 分页与嵌套字段映射）。
+
 ## [0.11.0-alpha] - 2026-12-15
 
 - **上报常驻调度状态**：新增 `POST /api/v1/harvest/schedule:report`（独立端点，不改
