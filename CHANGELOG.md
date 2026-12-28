@@ -3,6 +3,17 @@
 本文件记录 `wist-harvest` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.13.0-alpha] - 2026-12-28
+
+- **补齐负载均衡与云网络第一梯队字段**：腾讯云 CLB / 阿里云 SLB 新增 `LOAD_BALANCER` 采集
+  （实例类型、VIP、域名、所属 VPC/子网、安全组等）；ENI 增加 `network_state`、
+  `attachment_business`、`device_index`、`attach_time` 与私网 IP `AddressId`；
+  对等连接增加 `charge_type` / `qos_level` / `tags`；云联网补充 `instance_count` /
+  `qos_level` / 计费 / 限速 / 路由表数量及关联实例 `cidrs` / `ccn_uin`；NAT 增加
+  `subnet_id`、`network_state`、公网带宽/并发上限与 `public_ip_address_set`；
+  网络 ACL 关联字段同步补齐。
+- 同步更新配置开关、集合计划、快照统计、两云 mock API 测试与账号权限文档。
+
 ## [0.12.1-alpha] - 2026-12-22
 
 - **修复镜像发布标签**：单架构构建改为只按 digest 推送，多架构 tag 统一由 manifest job 创建；
