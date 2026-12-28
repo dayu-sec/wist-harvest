@@ -17,7 +17,7 @@ wist-harvest ──DSNAP 快照帧（schema=atlas.in.inventory.v1）──► wa
 
 ## 范围
 
-- 采集组 `inventory`，十类资产；腾讯云与阿里云支持全部十类，AWS 目前仅支持前四类。
+- 采集组 `inventory`，十一类资产；腾讯云与阿里云支持全部十一类，AWS 目前仅支持前四类。
 
 | 类型 | 腾讯云 | AWS | 阿里云 | 备注 |
 | --- | --- | --- | --- | --- |
@@ -31,10 +31,11 @@ wist-harvest ──DSNAP 快照帧（schema=atlas.in.inventory.v1）──► wa
 | `SECURITY_GROUP` | `vpc.DescribeSecurityGroups` | — | `ecs.DescribeSecurityGroups` | 仅对象与绑定；规则明细后置（`rules_state = not_collected`，`ingress`/`egress`） |
 | `NAT_GATEWAY` | `vpc.DescribeNatGateways` | — | `vpc.DescribeNatGateways` | 阿里云 `PageSize` 上限 50；规则明细后置（`snat`/`dnat`） |
 | `NETWORK_ACL` | `vpc.DescribeNetworkAcls` | — | `vpc.DescribeNetworkAcls` | 仅对象与子网关联；规则明细后置（`ingress`/`egress`） |
+| `LOAD_BALANCER` | `clb.DescribeLoadBalancers` | — | `slb.DescribeLoadBalancers` | CLB/SLB 仅采基础信息与 VIP；监听器/转发规则/后端/健康检查后置（`listeners`/`rules`） |
 
-- 配置 `[assets]`：上述十类各有一个开关（`cloud_host` / `eip` / `vpc` / `subnet` /
+- 配置 `[assets]`：上述十一类各有一个开关（`cloud_host` / `eip` / `vpc` / `subnet` /
   `network_interface` / `vpc_peering` / `cloud_network` / `security_group` / `nat_gateway` /
-  `network_acl`），默认全部 `true`；AWS 只识别前四个，新开关不影响 AWS。
+  `network_acl` / `load_balancer`），默认全部 `true`；AWS 只识别前四个，新开关不影响 AWS。
   关闭某类时不计划该类型，快照中 `coverage.type_states[<TYPE>].state = "skipped"`、
   `coverage.complete = false`；其余 `complete` 类型仍可正常退役（旧版 atlas 因
   `complete=false` 自动停止全部退役，安全降级）。
@@ -49,7 +50,7 @@ wist-harvest ──DSNAP 快照帧（schema=atlas.in.inventory.v1）──► wa
   `type_states`（`complete` / `partial` / `failed` / `skipped`）；只有**所有计划类型都
   `failed`/`skipped`** 时才进 `Aborted` 且**数据平面零帧**。
 - 凭据只从 `${SEC_*}` 或 0600 文件读，任何日志/报告/错误都过统一的脱敏器。
-- 不做：规则明细（安全组/ACL/NAT 规则、路由表与路由条目）、CLB/LB、任何 git 操作。
+- 不做：规则明细（安全组/ACL/NAT 规则、路由表与路由条目）、负载均衡监听器/转发规则/后端/健康检查、任何 git 操作。
 
 ## 多云：什么东西放在哪一层
 
@@ -166,7 +167,7 @@ wist-harvest/
 └── crates/
     ├── harvest-core/           # 与厂商无关：config/scope/page/spool/manifest/完整性/
     │                           #   租约/限速/脱敏/状态机/调度/编排
-    ├── harvest-tencent/        # TC3-HMAC-SHA256 签名 + 十类 reader + 字段归一
+    ├── harvest-tencent/        # TC3-HMAC-SHA256 签名 + 十一类 reader + 字段归一
     ├── harvest-aws/            # SigV4 签名 + ec2 reader（XML / NextToken）+ STS 身份
     ├── harvest-aliyun/         # RPC HMAC-SHA256 签名 + ecs/vpc/cbn reader + STS 身份
     ├── harvest-warp/           # 数据平面 sink：TLS + 长度前缀帧
@@ -447,7 +448,7 @@ spool/state 目录可写、数据平面端点可解析、是否有可续跑 spoo
 - **`wist-cost` 的 vendor 枚举**已扩到 `ALIYUN`（`wist-cost` 0.3.0 起）；同版本发布两侧，
   否则阿里云账单 manifest 会被旧消费方拒收；
 - 成本：18 个月回填的编排（现在是「一个范围跑一次」，外层脚本串）；COS 直传（现在只写本地目录）；
-- `exposure` 组的规则明细（安全组/ACL/NAT 规则、路由表与路由条目）与 CLB/LB；
+- `exposure` 组的规则明细（安全组/ACL/NAT 规则、路由表与路由条目）与负载均衡监听器/转发规则/后端/健康检查；
 - `env_ref` 的语义（设计 §9 缺口 3）：当前按配置直传，不做账号/项目/VPC 的切分推导；
 - `harvest_*` Prometheus 指标（报告已落盘，指标端点未接）；
 - 报告查询接口（现在只有文件）；

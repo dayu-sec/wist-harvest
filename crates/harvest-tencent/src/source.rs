@@ -528,6 +528,13 @@ pub fn plan_items(cfg: &SourceConfig, regions: &[String]) -> Vec<WorkItem> {
                 LANE_DEFAULT,
             ));
         }
+        if cfg.assets.load_balancer {
+            items.push(WorkItem::new(
+                AssetType::LoadBalancer,
+                region.clone(),
+                LANE_DEFAULT,
+            ));
+        }
     }
     // `CLOUD_NETWORK` 是账号级/全局资源：每轮只生成 1 条工作项，不按地域循环。
     if cfg.assets.cloud_network {
@@ -745,6 +752,24 @@ impl Source for TencentSource {
                 )
                 .await
             }
+            AssetType::LoadBalancer => {
+                let spec = PageSpec {
+                    action: first_tier::DESCRIBE_LOAD_BALANCERS,
+                    set_key: first_tier::LOAD_BALANCER_SET_KEY,
+                    limit_as_string: false,
+                    max_page_size: 100,
+                    extra_body: None,
+                };
+                paginate(
+                    &self.client,
+                    &spec,
+                    &item.region,
+                    page_size,
+                    |obj| first_tier::map_load_balancer(obj, &ctx),
+                    |rows| spool.append_rows(item, rows).map_err(HarvestError::from),
+                )
+                .await
+            }
             AssetType::CloudNetwork => self.fetch_cloud_networks(item, spool).await,
         }
     }
@@ -832,8 +857,8 @@ secret_key = { env = "SEC_TENCENT_SECRET_KEY" }
         );
         assert_eq!(
             items.len(),
-            2 * 10 + 1,
-            "每地域 10 条（EIP 两道）+ 全局 1 条 CLOUD_NETWORK"
+            2 * 11 + 1,
+            "每地域 11 条（EIP 两道）+ 全局 1 条 CLOUD_NETWORK"
         );
         let eip_lanes: Vec<&str> = items
             .iter()
@@ -857,6 +882,6 @@ secret_key = { env = "SEC_TENCENT_SECRET_KEY" }
         cfg.assets.eip = false;
         cfg.assets.subnet = false;
         let items = plan_items(&cfg, &["ap-guangzhou".to_string()]);
-        assert_eq!(items.len(), 8, "10 条 - EIP2 - 子网1 + 全局1");
+        assert_eq!(items.len(), 9, "11 条 - EIP2 - 子网1 + 全局1");
     }
 }

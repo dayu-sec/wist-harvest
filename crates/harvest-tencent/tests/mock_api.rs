@@ -342,6 +342,29 @@ fn inventory_handler(action: &str, body: &Value) -> Value {
             }],
             "RequestId": "req-nats"
         }),
+        "DescribeLoadBalancers" => json!({
+            "TotalCount": 1,
+            "LoadBalancerSet": [{
+                "LoadBalancerId": "lb-1",
+                "LoadBalancerName": "web-clb",
+                "VpcId": "vpc-1",
+                "SubnetId": "subnet-1",
+                "Zone": "ap-guangzhou-6",
+                "LoadBalancerType": "OPEN",
+                "Forward": 1,
+                "Domain": "lb.example.com",
+                "Status": "OPEN",
+                "StatusTime": "2026-10-01 10:00:00",
+                "ProjectId": "0",
+                "SecurityGroupIds": ["sg-1"],
+                "LoadBalancerVips": ["203.0.113.30"],
+                "VipIsp": "BGP",
+                "ChargeType": "POSTPAID_BY_HOUR",
+                "CreateTime": "2026-10-01 10:00:00",
+                "TagSet": []
+            }],
+            "RequestId": "req-lbs"
+        }),
         "DescribeProjects" => json!({
             "TotalCount": 0,
             "Projects": [],
@@ -637,6 +660,12 @@ async fn inventory_group_end_to_end() {
     assert_eq!(acls[0]["src_resource_id"], json!("acl-fallback"));
     assert_eq!(acls[0]["subnet_ids"], json!(["subnet-1", "subnet-2"]));
 
+    let lbs = payload["assets"]["LOAD_BALANCER"].as_array().unwrap();
+    assert_eq!(lbs.len(), 1);
+    assert_eq!(lbs[0]["src_resource_id"], json!("lb-1"));
+    assert_eq!(lbs[0]["load_balancer_vips"], json!(["203.0.113.30"]));
+    assert_eq!(lbs[0]["vip_isp"], json!("BGP"));
+
     for asset_type in [
         "NETWORK_INTERFACE",
         "VPC_PEERING",
@@ -644,6 +673,7 @@ async fn inventory_group_end_to_end() {
         "SECURITY_GROUP",
         "NAT_GATEWAY",
         "NETWORK_ACL",
+        "LOAD_BALANCER",
     ] {
         assert_eq!(
             payload["coverage"]["type_states"][asset_type]["state"],

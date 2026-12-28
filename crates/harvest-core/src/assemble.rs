@@ -12,9 +12,9 @@ use serde::de::DeserializeOwned;
 use crate::error::{ErrorClass, HarvestError};
 use crate::integrity::TypeVerification;
 use crate::model::{
-    AssetType, Assets, CloudHost, CloudNetwork, Coverage, Eip, NatGateway, NativeSnapshot,
-    NetworkAcl, NetworkInterface, SecurityGroup, Stats, Subnet, TypeCollectionState, TypeStat,
-    TypeState, Vpc, VpcPeering,
+    AssetType, Assets, CloudHost, CloudNetwork, Coverage, Eip, LoadBalancer, NatGateway,
+    NativeSnapshot, NetworkAcl, NetworkInterface, SecurityGroup, Stats, Subnet,
+    TypeCollectionState, TypeStat, TypeState, Vpc, VpcPeering,
 };
 use crate::scope::Scope;
 use crate::spool::Spool;
@@ -139,6 +139,7 @@ pub fn build_snapshot(
     load_type!(AssetType::SecurityGroup, SecurityGroup, security_groups);
     load_type!(AssetType::NatGateway, NatGateway, nat_gateways);
     load_type!(AssetType::NetworkAcl, NetworkAcl, network_acls);
+    load_type!(AssetType::LoadBalancer, LoadBalancer, load_balancers);
 
     let mut host_regions: BTreeMap<String, u64> = BTreeMap::new();
     for host in &hosts {
@@ -160,6 +161,7 @@ pub fn build_snapshot(
         security_group: stat(security_groups.len(), None),
         nat_gateway: stat(nat_gateways.len(), None),
         network_acl: stat(network_acls.len(), None),
+        load_balancer: stat(load_balancers.len(), None),
     };
 
     let collected_at = if manifest.collected_at.is_empty() {
@@ -196,6 +198,7 @@ pub fn build_snapshot(
             security_group: security_groups,
             nat_gateway: nat_gateways,
             network_acl: network_acls,
+            load_balancer: load_balancers,
         },
         stats,
         coverage,
@@ -341,7 +344,8 @@ impl_has_id!(
     CloudNetwork,
     SecurityGroup,
     NatGateway,
-    NetworkAcl
+    NetworkAcl,
+    LoadBalancer
 );
 
 #[cfg(test)]

@@ -36,6 +36,7 @@
 | `SECURITY_GROUP` | `vpc.DescribeSecurityGroups` | `vpc:DescribeSecurityGroups` |
 | `NAT_GATEWAY` | `vpc.DescribeNatGateways` | `vpc:DescribeNatGateways` |
 | `NETWORK_ACL` | `vpc.DescribeNetworkAcls` | `vpc:DescribeNetworkAcls` |
+| `LOAD_BALANCER` | `clb.DescribeLoadBalancers` | `clb:DescribeLoadBalancers` |
 | 项目名称（非阻断） | `tag.DescribeProjects` | `tag:DescribeProjects` |
 | 账号身份（覆盖范围 / 退役判定） | `sts.GetCallerIdentity` | 不需要额外授权 |
 
@@ -50,8 +51,8 @@
 
 - `CLOUD_NETWORK`（CCN）是账号级全局资源：采集器在 `region = "global"` 工作项里每轮
   调用一次，不传地域；每个 CCN 再分页拉取关联实例并嵌套到行内。
-- `SECURITY_GROUP` / `NAT_GATEWAY` / `NETWORK_ACL` 本轮只采对象与绑定/关联，规则明细后置
-  （`rules_state = not_collected`），不需要规则查询接口的权限。
+- `SECURITY_GROUP` / `NAT_GATEWAY` / `NETWORK_ACL` / `LOAD_BALANCER` 本轮只采对象、绑定/关联与
+  VIP 基础信息，规则明细后置（`rules_state = not_collected`），不需要规则/监听器查询接口的权限。
 - `DescribeProjects` 失败只记 warn，`project_id` 保留、名称置空，不阻断库存；
   `GetCallerIdentity` 失败也不阻断采集，但快照不带 `coverage.account`，下游不会用它做退役判定。
 - `DescribeRegions` 失败（`regions = "auto"` 且无可用地域）属于本轮范围无法确定，会让整轮失败；
@@ -77,6 +78,7 @@
 | --- | --- |
 | `QcloudCVMReadOnlyAccess` | CVM 实例、地域 |
 | `QcloudVPCReadOnlyAccess` | EIP / VPC / 子网 / ENI / 对等连接 / CCN / 安全组 / NAT / 网络 ACL |
+| `QcloudCLBReadOnlyAccess` | 负载均衡 CLB 实例基础信息与 VIP（`clb:DescribeLoadBalancers`） |
 | `QcloudTagReadOnlyAccess` | 标签/项目（`tag:DescribeProjects`） |
 | `QcloudBillingReadOnlyAccess` | 账单（只有 `cost` 需要） |
 
@@ -106,6 +108,7 @@
         "vpc:DescribeCcnAttachedInstances",
         "vpc:DescribeSecurityGroups",
         "vpc:DescribeNatGateways",
+        "clb:DescribeLoadBalancers",
         "tag:DescribeProjects"
       ],
       "resource": ["*"]
@@ -182,6 +185,7 @@ tccli vpc DescribeNetworkInterfaces --Region ap-guangzhou --Limit 1
 tccli vpc DescribeVpcPeeringConnections --Region ap-guangzhou --Limit 1
 tccli vpc DescribeSecurityGroups --Region ap-guangzhou --Limit 1
 tccli vpc DescribeNatGateways --Region ap-guangzhou --Limit 1
+tccli clb DescribeLoadBalancers --Region ap-guangzhou --Limit 1
 
 # CCN 是账号级全局接口；DescribeCcnAttachedInstances 需要 --CcnId
 tccli vpc DescribeCcns --Limit 1
@@ -250,7 +254,7 @@ wist-harvest once --config ... --source ...
 该类型记为 `failed`（`error_class = integrity`），避免把「没采到」当成「都不存在了」；
 其余类型仍会正常发布。只有所有类型都 `failed`/`skipped` 时整轮才 `Aborted`。
 
-如果账号确实没有该类资产，在 `harvest.toml` 显式放行对应类型（十类资产都可用）：
+如果账号确实没有该类资产，在 `harvest.toml` 显式放行对应类型（十一类资产都可用）：
 
 ```toml
 allow_empty = ["EIP"]     # 或 true（会同时关掉全部类型的保护）

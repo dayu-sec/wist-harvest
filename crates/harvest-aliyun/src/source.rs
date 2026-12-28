@@ -410,6 +410,13 @@ pub fn plan_items(cfg: &SourceConfig, regions: &[String]) -> Vec<WorkItem> {
                 LANE_DEFAULT,
             ));
         }
+        if cfg.assets.load_balancer {
+            items.push(WorkItem::new(
+                AssetType::LoadBalancer,
+                region.clone(),
+                LANE_DEFAULT,
+            ));
+        }
     }
     if cfg.assets.cloud_network {
         items.push(WorkItem::new(
@@ -634,6 +641,24 @@ impl Source for AliyunSource {
                 )
                 .await
             }
+            AssetType::LoadBalancer => {
+                let spec = PageSpec {
+                    action: first_tier::DESCRIBE_LOAD_BALANCERS,
+                    outer_key: first_tier::LOAD_BALANCER_OUTER_KEY,
+                    inner_key: first_tier::LOAD_BALANCER_INNER_KEY,
+                    pagination: Pagination::PageNumber { max_page_size: 100 },
+                    extra_params: Vec::new(),
+                };
+                paginate(
+                    &self.client,
+                    &spec,
+                    &item.region,
+                    page_size,
+                    |obj| first_tier::map_load_balancer(obj, &ctx),
+                    |rows| spool.append_rows(item, rows).map_err(HarvestError::from),
+                )
+                .await
+            }
             AssetType::CloudNetwork => self.fetch_cloud_networks(item, spool).await,
         }
     }
@@ -714,8 +739,8 @@ access_key_secret = { env = "SEC_ALIYUN_ACCESS_KEY_SECRET" }
         );
         assert_eq!(
             items.len(),
-            2 * 9 + 1,
-            "每地域 9 类 + 全局 1 条 CLOUD_NETWORK"
+            2 * 10 + 1,
+            "每地域 10 类 + 全局 1 条 CLOUD_NETWORK"
         );
         assert!(
             items
@@ -739,7 +764,7 @@ access_key_secret = { env = "SEC_ALIYUN_ACCESS_KEY_SECRET" }
         cfg.assets.eip = false;
         cfg.assets.subnet = false;
         let items = plan_items(&cfg, &["cn-hangzhou".to_string()]);
-        assert_eq!(items.len(), 8, "9 类 - 2 + 全局 1");
+        assert_eq!(items.len(), 9, "10 类 - 2 + 全局 1");
     }
 
     #[tokio::test]

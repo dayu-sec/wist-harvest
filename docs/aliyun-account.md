@@ -6,7 +6,7 @@
 ## 0. 快速清单
 
 1. 建一个 RAM 用户，**只开 OpenAPI 调用访问**，不要控制台登录；
-2. 挂 `AliyunECSReadOnlyAccess` + `AliyunVPCReadOnlyAccess` + `AliyunBSSReadOnlyAccess`；采云企业网（CEN）时再加 `AliyunCBNReadOnlyAccess`（控制台没有该策略就用 §3.3 自定义策略里的 `cbn:*` 两条）；对等连接使用 `vpc:ListVpcPeerConnections`，若系统策略未覆盖需在自定义策略里补上；
+2. 挂 `AliyunECSReadOnlyAccess` + `AliyunVPCReadOnlyAccess` + `AliyunSLBReadOnlyAccess` + `AliyunBSSReadOnlyAccess`；采云企业网（CEN）时再加 `AliyunCBNReadOnlyAccess`（控制台没有该策略就用 §3.3 自定义策略里的 `cbn:*` 两条）；对等连接使用 `vpc:ListVpcPeerConnections`，若系统策略未覆盖需在自定义策略里补上；
 3. **建完立刻核对**：`aliyun ram ListPoliciesForUser --UserName <u>` 必须看到上述策略（新账号默认**零策略**）；
 4. 把 AccessKey 写进 `.wist/sec-value.yml` 的 `ali_secretid` / `ali_secretkey`；
 5. 数据源写 `vendor = "ALIYUN"`、`source_code = "aliyun-prod"`；
@@ -34,12 +34,13 @@
 | `SECURITY_GROUP` | `ecs.DescribeSecurityGroups` | `ecs:DescribeSecurityGroups` |
 | `NAT_GATEWAY` | `vpc.DescribeNatGateways` | `vpc:DescribeNatGateways` |
 | `NETWORK_ACL` | `vpc.DescribeNetworkAcls` | `vpc:DescribeNetworkAcls` |
+| `LOAD_BALANCER` | `slb.DescribeLoadBalancers` | `slb:DescribeLoadBalancers` |
 | 账号身份（覆盖范围 / 退役判定） | `sts.GetCallerIdentity` | 不需要授权 |
 
 > `CLOUD_NETWORK`（CEN）是账号级全局资源：采集器在 `region = "global"` 工作项里每轮
 > 调用一次，不传 `RegionId`；每个 CEN 再分页拉取关联子实例。`SECURITY_GROUP` /
-> `NAT_GATEWAY` / `NETWORK_ACL` 本轮只采对象与绑定/关联，规则明细后置
-> （`rules_state = not_collected`），不需要规则查询接口的权限。
+> `NAT_GATEWAY` / `NETWORK_ACL` / `LOAD_BALANCER` 本轮只采对象、绑定/关联与 VIP
+> 基础信息，规则明细后置（`rules_state = not_collected`），不需要规则/监听器查询接口的权限。
 
 成本链路（`cost` 子命令 / `run --cost` 常驻循环；走数据面，帧标记 ` CBILL: `）：
 
@@ -99,6 +100,7 @@ aliyun ram ListAccessKeys --UserName harvest-readonly-<site>
 | --- | --- |
 | `AliyunECSReadOnlyAccess` | ECS 实例、地域、安全组 |
 | `AliyunVPCReadOnlyAccess` | EIP / VPC / 交换机 / 对等连接 / NAT 网关 / 网络 ACL（ENI 在 ECS 域，由 `AliyunECSReadOnlyAccess` 覆盖） |
+| `AliyunSLBReadOnlyAccess` | 负载均衡 SLB 实例基础信息与 VIP（`slb:DescribeLoadBalancers`） |
 | `AliyunCBNReadOnlyAccess` | 云企业网 CEN（`cbn:DescribeCens` / `cbn:DescribeCenAttachedChildInstances`；若控制台无此策略，用 §3.3 自定义策略里的 `cbn:*` 两条） |
 | `AliyunBSSReadOnlyAccess` | 账单（只有 `cost` 需要） |
 
@@ -107,6 +109,8 @@ aliyun ram AttachPolicyToUser --PolicyType System \
   --PolicyName AliyunECSReadOnlyAccess --UserName harvest-readonly-<site>
 aliyun ram AttachPolicyToUser --PolicyType System \
   --PolicyName AliyunVPCReadOnlyAccess --UserName harvest-readonly-<site>
+aliyun ram AttachPolicyToUser --PolicyType System \
+  --PolicyName AliyunSLBReadOnlyAccess --UserName harvest-readonly-<site>
 # 采集 CEN 时才需要（控制台没有该系统策略则跳过，改用自定义策略）
 aliyun ram AttachPolicyToUser --PolicyType System \
   --PolicyName AliyunCBNReadOnlyAccess --UserName harvest-readonly-<site>
@@ -116,7 +120,7 @@ aliyun ram AttachPolicyToUser --PolicyType System \
 
 ### 3.3 自定义最小权限（推荐）
 
-只授采集器真正调用的资产接口（共 12 个 action）：
+只授采集器真正调用的资产接口（共 13 个 action）：
 
 ```json
 {
@@ -135,6 +139,7 @@ aliyun ram AttachPolicyToUser --PolicyType System \
         "vpc:ListVpcPeerConnections",
         "vpc:DescribeNatGateways",
         "vpc:DescribeNetworkAcls",
+        "slb:DescribeLoadBalancers",
         "cbn:DescribeCens",
         "cbn:DescribeCenAttachedChildInstances"
       ],
@@ -263,6 +268,7 @@ aliyun ecs DescribeNetworkInterfaces --RegionId cn-hangzhou --MaxResults 10
 aliyun vpcpeer ListVpcPeerConnections --RegionId cn-hangzhou --MaxResults 1
 aliyun vpc DescribeNatGateways --RegionId cn-hangzhou --PageSize 1
 aliyun vpc DescribeNetworkAcls --RegionId cn-hangzhou --PageSize 1
+aliyun slb DescribeLoadBalancers --RegionId cn-hangzhou --PageSize 1
 # CEN 是账号级全局接口；DescribeCenAttachedChildInstances 需要 --CenId
 # aliyun cbn DescribeCens --PageSize 1
 # aliyun cbn DescribeCenAttachedChildInstances --CenId cen-xxx --PageSize 1
@@ -374,7 +380,7 @@ openssl x509 -in harvest-run/state/identity/client.crt -noout -subject
 该类型记为 `failed`（`error_class = integrity`），避免把「没采到」当成「都不存在了」；
 其余类型仍会正常发布。只有所有类型都 `failed`/`skipped` 时整轮才 `Aborted`。
 
-如果账号确实没有该类资产，在 `harvest.toml` 显式放行对应类型（十类资产都可用）：
+如果账号确实没有该类资产，在 `harvest.toml` 显式放行对应类型（十一类资产都可用）：
 
 ```toml
 allow_empty = ["EIP"]     # 或 true（会同时关掉全部类型的保护）

@@ -116,10 +116,11 @@ pub enum AssetType {
     SecurityGroup,
     NatGateway,
     NetworkAcl,
+    LoadBalancer,
 }
 
 impl AssetType {
-    pub const ALL: [AssetType; 10] = [
+    pub const ALL: [AssetType; 11] = [
         AssetType::CloudHost,
         AssetType::Eip,
         AssetType::Vpc,
@@ -130,6 +131,7 @@ impl AssetType {
         AssetType::SecurityGroup,
         AssetType::NatGateway,
         AssetType::NetworkAcl,
+        AssetType::LoadBalancer,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -144,6 +146,7 @@ impl AssetType {
             Self::SecurityGroup => "SECURITY_GROUP",
             Self::NatGateway => "NAT_GATEWAY",
             Self::NetworkAcl => "NETWORK_ACL",
+            Self::LoadBalancer => "LOAD_BALANCER",
         }
     }
 }
@@ -169,6 +172,7 @@ impl std::str::FromStr for AssetType {
             "SECURITY_GROUP" => Ok(Self::SecurityGroup),
             "NAT_GATEWAY" => Ok(Self::NatGateway),
             "NETWORK_ACL" => Ok(Self::NetworkAcl),
+            "LOAD_BALANCER" | "CLB" => Ok(Self::LoadBalancer),
             other => Err(format!("unknown asset type: {other}")),
         }
     }
@@ -535,6 +539,9 @@ pub struct NetworkInterfacePrivateIp {
     pub is_primary: Presence<bool>,
     #[serde(default, skip_serializing_if = "Presence::is_absent")]
     pub public_ip_address: Presence<String>,
+    /// 对应弹性公网 IP / 公网地址的资源 ID（腾讯 `AddressId`）。
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub address_id: Presence<String>,
 }
 
 /// 弹性网卡（ENI，§4.3.1）。
@@ -557,7 +564,15 @@ pub struct NetworkInterface {
     #[serde(default, skip_serializing_if = "Presence::is_absent")]
     pub status: Presence<String>,
     #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub network_state: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
     pub zone: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub attachment_business: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub device_index: Presence<i64>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub attached_at: Presence<String>,
     #[serde(default, skip_serializing_if = "Presence::is_absent")]
     pub private_ips: Presence<Vec<NetworkInterfacePrivateIp>>,
     #[serde(default, skip_serializing_if = "Presence::is_absent")]
@@ -598,9 +613,15 @@ pub struct VpcPeering {
     #[serde(default, skip_serializing_if = "Presence::is_absent")]
     pub bandwidth_mbps: Presence<i64>,
     #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub charge_type: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub qos_level: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
     pub description: Presence<String>,
     #[serde(default, skip_serializing_if = "Presence::is_absent")]
     pub created_time: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub tags: Presence<Vec<Tag>>,
     #[serde(default)]
     pub rules_state: RulesState,
 }
@@ -625,6 +646,12 @@ pub struct CloudNetworkAttachment {
     pub attached_at: Presence<String>,
     #[serde(default, skip_serializing_if = "Presence::is_absent")]
     pub route_table_id: Presence<String>,
+    /// 关联实例网段。
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub cidrs: Presence<Vec<String>>,
+    /// 云联网所属云账号（腾讯 `CcnUin`）。
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub cloud_network_account_id: Presence<String>,
 }
 
 /// 云联网 CCN / CEN（§4.3.3）。
@@ -641,6 +668,18 @@ pub struct CloudNetwork {
     pub bandwidth_mode: Presence<String>,
     #[serde(default, skip_serializing_if = "Presence::is_absent")]
     pub route_mode: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub instance_count: Presence<i64>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub qos_level: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub charge_type: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub metering_type: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub bandwidth_limit_type: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub route_table_count: Presence<i64>,
     #[serde(default, skip_serializing_if = "Presence::is_absent")]
     pub description: Presence<String>,
     #[serde(default, skip_serializing_if = "Presence::is_absent")]
@@ -672,6 +711,15 @@ pub struct SecurityGroup {
     pub rules_state: RulesState,
 }
 
+/// NAT 网关绑定的公网地址（需求 #7：公网 IP + AddressId）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NatGatewayPublicIp {
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub address: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub address_id: Presence<String>,
+}
+
 /// NAT 网关（§4.3.5）。SNAT/DNAT 规则后置。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NatGateway {
@@ -682,17 +730,27 @@ pub struct NatGateway {
     #[serde(default, skip_serializing_if = "Presence::is_absent")]
     pub vpc_id: Presence<String>,
     #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub subnet_id: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
     pub zone: Presence<String>,
     #[serde(default, skip_serializing_if = "Presence::is_absent")]
     pub nat_type: Presence<String>,
     #[serde(default, skip_serializing_if = "Presence::is_absent")]
     pub status: Presence<String>,
     #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub network_state: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
     pub spec: Presence<String>,
     #[serde(default, skip_serializing_if = "Presence::is_absent")]
     pub bandwidth_mbps: Presence<i64>,
     #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub internet_max_bandwidth_out: Presence<i64>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub max_concurrent_connection: Presence<i64>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
     pub public_ip_addresses: Presence<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub public_ip_address_set: Presence<Vec<NatGatewayPublicIp>>,
     #[serde(default, skip_serializing_if = "Presence::is_absent")]
     pub security_group_ids: Presence<Vec<String>>,
     #[serde(default, skip_serializing_if = "Presence::is_absent")]
@@ -726,6 +784,47 @@ pub struct NetworkAcl {
     pub rules_state: RulesState,
 }
 
+/// 负载均衡（CLB / SLB）。监听器/转发规则/后端/健康检查后置。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoadBalancer {
+    pub src_resource_id: String,
+    pub resource_name: String,
+    pub region: String,
+    pub region_name: String,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub vpc_id: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub subnet_id: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub zone: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub load_balancer_type: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub forward: Presence<i64>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub domain: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub status: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub status_time: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub resource_group_id: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub security_group_ids: Presence<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub load_balancer_vips: Presence<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub vip_isp: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub charge_type: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub created_time: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    pub tags: Presence<Vec<Tag>>,
+    #[serde(default)]
+    pub rules_state: RulesState,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Assets {
     #[serde(rename = "CLOUD_HOST")]
@@ -748,6 +847,8 @@ pub struct Assets {
     pub nat_gateway: Vec<NatGateway>,
     #[serde(rename = "NETWORK_ACL", default)]
     pub network_acl: Vec<NetworkAcl>,
+    #[serde(rename = "LOAD_BALANCER", default)]
+    pub load_balancer: Vec<LoadBalancer>,
 }
 
 /// `stats` 是完整性证据，不是下游必需字段。
@@ -780,6 +881,8 @@ pub struct Stats {
     pub nat_gateway: TypeStat,
     #[serde(rename = "NETWORK_ACL", default)]
     pub network_acl: TypeStat,
+    #[serde(rename = "LOAD_BALANCER", default)]
+    pub load_balancer: TypeStat,
 }
 
 impl Stats {
@@ -795,6 +898,7 @@ impl Stats {
             AssetType::SecurityGroup => &self.security_group,
             AssetType::NatGateway => &self.nat_gateway,
             AssetType::NetworkAcl => &self.network_acl,
+            AssetType::LoadBalancer => &self.load_balancer,
         }
     }
 }
@@ -980,7 +1084,7 @@ mod tests {
             full.clone().for_planned_types(&subset).scope,
             CoverageScope::Account
         );
-        assert_eq!(Coverage::missing_asset_types(&subset).len(), 7);
+        assert_eq!(Coverage::missing_asset_types(&subset).len(), 8);
 
         // 已经是 partial 的不会被「升级」。
         let partial = Coverage::partial();

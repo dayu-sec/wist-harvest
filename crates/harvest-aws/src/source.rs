@@ -352,7 +352,8 @@ impl Source for AwsSource {
             | AssetType::CloudNetwork
             | AssetType::SecurityGroup
             | AssetType::NatGateway
-            | AssetType::NetworkAcl => Err(HarvestError::new(
+            | AssetType::NetworkAcl
+            | AssetType::LoadBalancer => Err(HarvestError::new(
                 ErrorClass::InvalidParam,
                 format!("AWS 暂不支持资产类型 {}", item.asset_type),
             )

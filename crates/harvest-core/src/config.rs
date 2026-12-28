@@ -800,6 +800,8 @@ pub struct AssetToggles {
     pub nat_gateway: bool,
     #[serde(default = "yes")]
     pub network_acl: bool,
+    #[serde(default = "yes")]
+    pub load_balancer: bool,
 }
 
 impl Default for AssetToggles {
@@ -815,6 +817,7 @@ impl Default for AssetToggles {
             security_group: true,
             nat_gateway: true,
             network_acl: true,
+            load_balancer: true,
         }
     }
 }
@@ -983,6 +986,9 @@ impl SourceConfig {
         }
         if self.assets.network_acl {
             out.push(AssetType::NetworkAcl);
+        }
+        if self.assets.load_balancer {
+            out.push(AssetType::LoadBalancer);
         }
         out
     }

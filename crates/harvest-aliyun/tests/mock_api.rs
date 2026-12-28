@@ -339,6 +339,25 @@ fn inventory_handler(action: &str, params: &Value) -> Value {
                 "CreationTime": "2026-10-01T10:00:00Z"
             }]}
         }),
+        "DescribeLoadBalancers" => json!({
+            "RequestId": "req-lbs",
+            "TotalCount": 1,
+            "LoadBalancers": {"LoadBalancer": [{
+                "LoadBalancerId": "lb-1",
+                "LoadBalancerName": "web-clb",
+                "VpcId": "vpc-1",
+                "VSwitchId": "vsw-1",
+                "MasterZoneId": "cn-hangzhou-h",
+                "AddressType": "internet",
+                "LoadBalancerStatus": "active",
+                "ResourceGroupId": "rg-1",
+                "Address": "203.0.113.30",
+                "SecurityGroupIds": {"SecurityGroupId": ["sg-1"]},
+                "PayType": "PayOnDemand",
+                "CreateTime": "2026-10-01T10:00:00Z",
+                "Tags": {"Tag": []}
+            }]}
+        }),
         other => json!({
             "RequestId": "req-unknown",
             "Code": "InvalidAction",
@@ -627,7 +646,15 @@ async fn inventory_group_end_to_end() {
         1
     );
     assert_eq!(
+        payload["assets"]["LOAD_BALANCER"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(
         payload["coverage"]["type_states"]["NETWORK_INTERFACE"]["state"],
+        json!("complete")
+    );
+    assert_eq!(
+        payload["coverage"]["type_states"]["LOAD_BALANCER"]["state"],
         json!("complete")
     );
 
@@ -669,6 +696,12 @@ async fn inventory_group_end_to_end() {
     let acl = &payload["assets"]["NETWORK_ACL"][0];
     assert_eq!(acl["subnet_ids"], json!(["vsw-1"]));
     assert_eq!(acl["rules_state"]["state"], json!("not_collected"));
+
+    let lb = &payload["assets"]["LOAD_BALANCER"][0];
+    assert_eq!(lb["src_resource_id"], json!("lb-1"));
+    assert_eq!(lb["load_balancer_vips"], json!(["203.0.113.30"]));
+    assert_eq!(lb["resource_group_id"], json!("rg-1"));
+    assert_eq!(lb["rules_state"]["state"], json!("not_collected"));
 
     let hosts = payload["assets"]["CLOUD_HOST"].as_array().unwrap();
     assert_eq!(hosts.len(), 3);
